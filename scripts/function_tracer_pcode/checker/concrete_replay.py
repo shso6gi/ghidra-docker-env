@@ -33,6 +33,7 @@ from scripts.function_tracer_pcode.proof.concrete_counterexample import (
     ConcreteSideFacts,
     ConcreteSubject,
     LazyObservationFacts,
+    MonitorPermitFacts,
     ReturnObservationFacts,
 )
 
@@ -203,6 +204,51 @@ def smt_parity_of_side(observation_inputs: Optional[Mapping[str, Any]], side: Fa
     }
 
 
+def program_fact_handles(program_facts: Any, abi: Any, side: FactSide, producer_site: str) -> Dict[FactKind, FactHandle]:
+    """The leaf facts of one side's program and ABI model, as handles.
+
+    ``PROGRAM_IMAGE``: the loaded image (its blocks, their ranges and
+    attributes), named by the program's sha256.  ``PROGRAM_CODE_MODEL``: what
+    Ghidra's auto-analysis built from it (instructions, function boundaries,
+    call references, symbols), an analysis stage of its own named by the
+    Ghidra version.  ``ABI_MODEL``: the concrete layer's ABI model.
+    """
+    facts = program_facts if isinstance(program_facts, Mapping) else {}
+    sha = str(facts.get("sha256") or getattr(program_facts, "sha256", "") or "")
+    abi_id = getattr(getattr(abi, "abi_id", None), "value", None) or str(getattr(abi, "abi_id", ""))
+    ghidra = str(facts.get("ghidra") or "")
+    return {
+        FactKind.PROGRAM_IMAGE: FactHandle(
+            FactKind.PROGRAM_IMAGE, FactTarget(side, FactSlot.PROGRAM),
+            provenance=FactProvenance.leaf(producer_site=producer_site, origin=f"program_sha256:{sha or 'unknown'}"),
+            value=sha,
+        ),
+        FactKind.PROGRAM_CODE_MODEL: FactHandle(
+            FactKind.PROGRAM_CODE_MODEL, FactTarget(side, FactSlot.PROGRAM),
+            provenance=FactProvenance.leaf(
+                producer_site=producer_site,
+                origin=f"ghidra_auto_analysis:{ghidra or 'unknown'}:program_sha256:{sha or 'unknown'}",
+            ),
+            value={"ghidra": ghidra, "program_sha256": sha},
+        ),
+        FactKind.ABI_MODEL: FactHandle(
+            FactKind.ABI_MODEL, FactTarget(side, FactSlot.FUNCTION),
+            provenance=FactProvenance.leaf(producer_site=producer_site, origin=f"abi_model:{abi_id or 'unknown'}"),
+            value=abi_id,
+        ),
+    }
+
+
+#: The producer site of the input-validity rules' permit facts (Issue #331).
+MONITOR_PERMIT_FACTS_PRODUCER_SITE = "checker.concrete_replay.monitor_permit_facts"
+
+
+def monitor_permit_facts(program_facts: Any, abi: Any, side: FactSide) -> MonitorPermitFacts:
+    """The facts the input-validity rules of one side read when they allow a run
+    (Issue #331): the program image, Ghidra's function entries and the ABI model."""
+    return MonitorPermitFacts(program_fact_handles(program_facts, abi, side, MONITOR_PERMIT_FACTS_PRODUCER_SITE))
+
+
 def return_observation_facts(
     program: Any,
     entry: int,
@@ -248,29 +294,9 @@ def return_observation_facts(
     status = {
         "SCANNED": EvidenceStatus.CONSULTED, "STOPPED": EvidenceStatus.DEADLINE,
     }.get(evidence.status, EvidenceStatus.FAILED)
-    facts = program_facts if isinstance(program_facts, Mapping) else {}
-    sha = str(facts.get("sha256") or getattr(program_facts, "sha256", "") or "")
-    abi_id = getattr(getattr(abi, "abi_id", None), "value", None) or str(getattr(abi, "abi_id", ""))
-    ghidra = str(facts.get("ghidra") or "")
-    image = FactHandle(
-        FactKind.PROGRAM_IMAGE, FactTarget(side, FactSlot.PROGRAM),
-        provenance=FactProvenance.leaf(producer_site=OBSERVATION_FACTS_PRODUCER_SITE, origin=f"program_sha256:{sha or 'unknown'}"),
-        value=sha,
-    )
-    # E-b reads the instructions, function boundaries, call references and symbols Ghidra's
-    # auto-analysis built from the image: an analysis stage of its own (named by the Ghidra version)
-    code_model = FactHandle(
-        FactKind.PROGRAM_CODE_MODEL, FactTarget(side, FactSlot.PROGRAM),
-        provenance=FactProvenance.leaf(
-            producer_site=OBSERVATION_FACTS_PRODUCER_SITE,
-            origin=f"ghidra_auto_analysis:{ghidra or 'unknown'}:program_sha256:{sha or 'unknown'}",
-        ),
-        value={"ghidra": ghidra, "program_sha256": sha},
-    )
-    model = FactHandle(
-        FactKind.ABI_MODEL, FactTarget(side, FactSlot.FUNCTION),
-        provenance=FactProvenance.leaf(producer_site=OBSERVATION_FACTS_PRODUCER_SITE, origin=f"abi_model:{abi_id or 'unknown'}"),
-        value=abi_id,
+    handles = program_fact_handles(program_facts, abi, side, OBSERVATION_FACTS_PRODUCER_SITE)
+    image, code_model, model = (
+        handles[FactKind.PROGRAM_IMAGE], handles[FactKind.PROGRAM_CODE_MODEL], handles[FactKind.ABI_MODEL],
     )
     demand = FactHandle(
         FactKind.RETURN_CALLER_DEMAND, target,
@@ -319,6 +345,7 @@ def open_concrete_subjects(
                 lambda program=program, entry=entry, abi=abi, facts=executor.program_facts, side=side, parity=parity:
                 return_observation_facts(program, entry, abi, facts, side, parity)
             ),
+            monitor_permit_facts(executor.program_facts, abi, side),
         ))
     return subjects[0], subjects[1]
 

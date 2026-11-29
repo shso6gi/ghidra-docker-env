@@ -96,6 +96,7 @@ def _clean(value, **kw):
     kw.setdefault("fp_operations_tracked", True)
     kw.setdefault("integer_ub_operations_tracked", True)
     kw.setdefault("address_provenance_tracked", True)
+    kw.setdefault("ub_rules_tracked", True)
     return ExecutionResult(Termination.RETURNED, 4, (("x0", ObservedRegister(value, 8, None, 8)),), **kw)
 
 

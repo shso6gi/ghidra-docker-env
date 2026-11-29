@@ -33,6 +33,15 @@ suffix of its side (``proof.formula.params``) and is found in a witness by that
 name, its storage by the analysis' parameter record.  Nothing else of the
 formula is read.
 
+Input validity (Issue #331, F0).  Every run is checked by the input-validity
+rules (``concrete.ub_monitor``); a run they refuse is no evidence, like any
+other hazard.  A confirmed difference carries the pair's M1 record
+(``input_monitor``: whether every ``U_RUN`` row of the table is closed on both
+runs, which rows are open) for the later stages that assign the validity level;
+this module assigns none.  The rules that *allowed* something on the confirmed
+runs read program and ABI facts; those facts (``MonitorPermitFacts``) enter
+the evidence's ``relies_on``.  Refusals add nothing to it.
+
 Facts, not analyses (Issue #325).  This module never receives an analysis
 object.  What it reads of each side's analysis -- the parameter records, the
 return storage descriptor and whether the return is a pointer -- arrives as
@@ -69,6 +78,7 @@ from scripts.function_tracer_pcode.concrete.replay import (
     replay_witnesses,
 )
 from scripts.function_tracer_pcode.concrete.storage import StorageLocation
+from scripts.function_tracer_pcode.concrete.ub_monitor import pair_monitor_json, permit_fact_kinds
 from scripts.function_tracer_pcode.concrete.witness import FormulaInput
 from scripts.function_tracer_pcode.core.fact_reliance import (
     FactHandle,
@@ -83,7 +93,7 @@ from scripts.function_tracer_pcode.proof.assumptions import (
     normalize_assumption_premises,
 )
 
-CONCRETE_PROOF_ADAPTER_VERSION = "concrete-counterexample-proof-v2"
+CONCRETE_PROOF_ADAPTER_VERSION = "concrete-counterexample-proof-v3"
 
 #: authority 側 ``ConditionalDecisiveProofKind`` と同じ名前（import はしない）。
 CONDITIONAL_CONCRETE_COUNTEREXAMPLE = "CONDITIONAL_CONCRETE_COUNTEREXAMPLE"
@@ -255,6 +265,35 @@ class LazyObservationFacts:
         return self._relied
 
 
+class MonitorPermitFacts:
+    """The program and ABI facts of one side that the input-validity rules read
+    when they allowed a run (Issue #331), as fact handles by kind.
+
+    Only the kinds the confirmed runs' permitting rules actually read
+    (``concrete.ub_monitor.permit_fact_kinds``) are relied on, and only once a
+    difference was confirmed: a refusal relies on nothing.
+    """
+
+    def __init__(self, handles: Mapping[FactKind, FactHandle]):
+        for kind, handle in handles.items():
+            if type(handle) is not FactHandle or handle.ref.kind is not kind:
+                raise TypeError(f"monitor permit facts carry a {kind.value} FactHandle under {kind.value}")
+        self._handles = dict(handles)
+        self._relied: Tuple[FactHandle, ...] = ()
+
+    def rely_on(self, kinds: Iterable[FactKind]) -> None:
+        relied = []
+        for kind in sorted(set(kinds), key=lambda k: k.value):
+            handle = self._handles.get(kind)
+            if handle is None:
+                raise ValueError(f"no {kind.value} fact for a permitting rule (fail closed)")
+            relied.append(handle)
+        self._relied = tuple(relied)
+
+    def relied_handles(self) -> Tuple[FactHandle, ...]:
+        return self._relied
+
+
 def formula_inputs(
     parameters: FactHandle,
     suffix: str,
@@ -340,6 +379,9 @@ def subject_reliance(subjects: Optional[Sequence[Any]]) -> ReliesOn:
         # Issue #327: the observation evidence an element's state was decided with
         if subject.observation_facts is not None:
             handles.extend(subject.observation_facts.relied_handles())
+        # Issue #331: the facts of the rules that allowed the confirmed runs
+        if subject.permit_facts is not None:
+            handles.extend(subject.permit_facts.relied_handles())
     return ReliesOn.closure_of(handles)
 
 
@@ -429,6 +471,9 @@ class ConcreteCounterexampleArtifact:
     #: Issue #327: the classification of the confirmed difference's return observation
     #: (``ObservationClassification.to_json``), ``None`` when no difference was classified
     observation: Optional[Mapping[str, Any]] = None
+    #: Issue #331: the confirmed replay's M1 record (``ub_monitor.pair_monitor_json``),
+    #: ``None`` when no difference was confirmed
+    input_monitor: Optional[Mapping[str, Any]] = None
 
     def __init__(self, *, _factory_token: object = None, diagnostics: Optional[Mapping[str, Any]] = None,
                  **fields: Any) -> None:
@@ -437,6 +482,7 @@ class ConcreteCounterexampleArtifact:
         for name in ("proof_kind", "plan", "witness_count", "confirmed", "artifact_digest"):
             object.__setattr__(self, name, fields[name])
         object.__setattr__(self, "observation", fields.get("observation"))
+        object.__setattr__(self, "input_monitor", fields.get("input_monitor"))
         object.__setattr__(self, "assumption_set", tuple(fields["assumption_set"]))
         object.__setattr__(self, "replays", tuple(fields["replays"]))
         object.__setattr__(self, "programs", tuple(fields["programs"]))
@@ -462,6 +508,7 @@ class ConcreteCounterexampleArtifact:
             "programs": list(self.programs),
             "non_decisive_reasons": list(self.non_decisive_reasons),
             "observation": self.observation,
+            "input_monitor": self.input_monitor,
         }
 
     def validate(self) -> None:
@@ -481,6 +528,8 @@ class ConcreteCounterexampleArtifact:
                 raise ValueError("the confirmed replay of a concrete proof is not a confirmation")
             if not isinstance(self.observation, Mapping) or self.observation.get("conflict") is not False:
                 raise ValueError("a decisive concrete proof carries a conflict-free observation classification")
+            if not isinstance(self.input_monitor, Mapping) or not isinstance(self.input_monitor.get("m1_closed"), bool):
+                raise ValueError("a decisive concrete proof carries its M1 record")
         elif self.confirmed is not None:
             raise ValueError("a non-decisive concrete proof names no confirmed replay")
 
@@ -515,6 +564,7 @@ class ConcreteCounterexampleArtifact:
         fields.setdefault("programs", ())
         fields.setdefault("non_decisive_reasons", ())
         fields.setdefault("observation", None)
+        fields.setdefault("input_monitor", None)
         draft = cls(_factory_token=_CONCRETE_ARTIFACT_FACTORY_TOKEN, artifact_digest="", **fields)
         artifact = cls(
             _factory_token=_CONCRETE_ARTIFACT_FACTORY_TOKEN,
@@ -554,12 +604,16 @@ class ConcreteSubject:
     side_facts: ConcreteSideFacts
     #: the side's return-observation evidence, read only after a confirmation (Issue #327)
     observation_facts: Optional[LazyObservationFacts] = None
+    #: the facts the input-validity rules read when they allowed a run (Issue #331)
+    permit_facts: Optional[MonitorPermitFacts] = None
 
     def __post_init__(self) -> None:
         if type(self.side_facts) is not ConcreteSideFacts:
             raise TypeError("a concrete subject carries its ConcreteSideFacts")
         if self.observation_facts is not None and type(self.observation_facts) is not LazyObservationFacts:
             raise TypeError("a concrete subject's observation evidence is a LazyObservationFacts")
+        if self.permit_facts is not None and type(self.permit_facts) is not MonitorPermitFacts:
+            raise TypeError("a concrete subject's permit facts are a MonitorPermitFacts")
 
 
 def run_concrete_counterexample_proof(
@@ -639,19 +693,25 @@ def run_concrete_counterexample_proof(
     observation, evidence = classify_observation(plan, subjects, replays[confirmed])
     record = observation.to_json()
     diagnostics["observation_evidence"] = evidence
+    confirmed_results = replays[confirmed].results
+    # Issue #331: the pair's M1 record (recorded; the validity level is assigned later)
+    input_monitor = pair_monitor_json(confirmed_results[0], confirmed_results[1])
     if observation.conflict:
         # Issue #327: evidence contradicts the compared observation; refuse the difference
         # (the replay records stay; a conflict is about the pair, so no later witness is tried)
         return ConcreteCounterexampleArtifact._create(
             plan="OK", witness_count=len(witnesses), replays=records, programs=programs,
             non_decisive_reasons=(CONCRETE_OBSERVATION_CONFLICT,), diagnostics=diagnostics,
-            observation=record,
+            observation=record, input_monitor=input_monitor,
         )
+    for subject, result in zip(subjects, confirmed_results):
+        if subject.permit_facts is not None:
+            subject.permit_facts.rely_on(permit_fact_kinds(result))
     return ConcreteCounterexampleArtifact._create(
         proof_kind=CONDITIONAL_CONCRETE_COUNTEREXAMPLE,
         assumption_set=concrete_premises(plan, programs, observation),
         plan="OK", witness_count=len(witnesses), replays=records, confirmed=confirmed,
-        programs=programs, diagnostics=diagnostics, observation=record,
+        programs=programs, diagnostics=diagnostics, observation=record, input_monitor=input_monitor,
     )
 
 

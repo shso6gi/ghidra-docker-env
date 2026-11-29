@@ -44,6 +44,15 @@ Version 1 traces (C1, without values) still replay; a run whose monitors
 needed values it lacks replays as not monitored.  Version 2 traces (C3) lack
 the image ranges, the address registers of the entry state and the values of
 pointer-sized loads: they replay as not ``address_provenance_tracked``.
+Version 3 traces lack the program facts of the input-validity rules (#331:
+the function entries, the read-only and external blocks, the return-address
+and entry-value registers) and the values of the operations that write the
+stack pointer and the return-address register: they replay as not
+``ub_rules_tracked`` (no rule runs, and the comparison refuses them).
+
+A result's JSON carries its monitor record (``ub_monitor``,
+``concrete.ub_monitor.monitor_record``), derived from the result and not
+read back.
 """
 
 from __future__ import annotations
@@ -62,6 +71,7 @@ from scripts.function_tracer_pcode.concrete.executor import (
     Termination,
 )
 from scripts.function_tracer_pcode.concrete.observation import FpFormat, ObservedRegister
+from scripts.function_tracer_pcode.concrete.ub_monitor import monitor_record
 from scripts.function_tracer_pcode.concrete.run_observer import (
     OpDescriptor,
     RegisterFact,
@@ -70,10 +80,11 @@ from scripts.function_tracer_pcode.concrete.run_observer import (
     Varnode,
 )
 
-TRACE_SCHEMA = "concrete-run-trace-v3"
+TRACE_SCHEMA = "concrete-run-trace-v4"
+TRACE_SCHEMA_V3 = "concrete-run-trace-v3"
 TRACE_SCHEMA_V2 = "concrete-run-trace-v2"
 TRACE_SCHEMA_V1 = "concrete-run-trace-v1"
-_SCHEMAS = (TRACE_SCHEMA, TRACE_SCHEMA_V2, TRACE_SCHEMA_V1)
+_SCHEMAS = (TRACE_SCHEMA, TRACE_SCHEMA_V3, TRACE_SCHEMA_V2, TRACE_SCHEMA_V1)
 
 
 # ------------------------------------------------------------- encoding
@@ -114,6 +125,12 @@ def setup_to_json(setup: RunSetup) -> Dict[str, Any]:
         "zero_initialized_ranges": [list(r) for r in setup.zero_initialized_ranges],
         "c_int_bytes": setup.c_int_bytes,
         "image_ranges": [list(r) for r in setup.image_ranges],
+        "ub_rule_facts": setup.ub_rule_facts,
+        "function_entries": list(setup.function_entries),
+        "read_only_ranges": [list(r) for r in setup.read_only_ranges],
+        "external_ranges": [list(r) for r in setup.external_ranges],
+        "return_address_register": setup.return_address_register,
+        "entry_value_registers": list(setup.entry_value_registers),
     }
 
 
@@ -131,6 +148,12 @@ def setup_from_json(raw: Mapping[str, Any]) -> RunSetup:
         zero_initialized_ranges=tuple((int(a), int(b)) for a, b in raw.get("zero_initialized_ranges", ())),
         c_int_bytes=int(raw.get("c_int_bytes", 0)),
         image_ranges=tuple((int(a), int(b)) for a, b in raw.get("image_ranges", ())),
+        ub_rule_facts=bool(raw.get("ub_rule_facts", False)),
+        function_entries=tuple(int(a) for a in raw.get("function_entries", ())),
+        read_only_ranges=tuple((int(a), int(b)) for a, b in raw.get("read_only_ranges", ())),
+        external_ranges=tuple((int(a), int(b)) for a, b in raw.get("external_ranges", ())),
+        return_address_register=str(raw.get("return_address_register", "")),
+        entry_value_registers=tuple(str(n) for n in raw.get("entry_value_registers", ())),
     )
 
 
@@ -189,6 +212,10 @@ def result_to_json(result: ExecutionResult) -> Dict[str, Any]:
             for o in result.integer_overflows
         ],
         "detail": result.detail,
+        "ub_rules_tracked": result.ub_rules_tracked,
+        "ub_rule_events": [list(e) for e in result.ub_rule_events],
+        # derived (never read back): the run's state per row of the UB table
+        "ub_monitor": monitor_record(result).to_json(),
     }
 
 
@@ -209,6 +236,8 @@ def result_from_json(raw: Mapping[str, Any]) -> ExecutionResult:
             for a, m, w, d, c, u in raw.get("integer_overflows", ())
         ),
         detail=str(raw["detail"]),
+        ub_rules_tracked=bool(raw.get("ub_rules_tracked", False)),
+        ub_rule_events=tuple((str(n), int(c)) for n, c in raw.get("ub_rule_events", ())),
     )
 
 
@@ -336,6 +365,9 @@ def replay_trace(trace: Mapping[str, Any]) -> Tuple[ExecutionResult, ExecutionRe
     if trace.get("schema") not in _SCHEMAS:
         raise ValueError(f"not a {TRACE_SCHEMA} trace: {trace.get('schema')!r}")
     setup = setup_from_json(trace["setup"])
+    if trace.get("schema") != TRACE_SCHEMA:
+        # an older trace never carries the rules' facts and values (#331)
+        setup = replace(setup, ub_rule_facts=False)
     request = request_from_json(trace["request"])
     return replay_events(setup, request, trace["events"]), result_from_json(trace["result"])
 

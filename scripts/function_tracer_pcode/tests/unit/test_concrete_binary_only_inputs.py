@@ -28,7 +28,11 @@ ALLOWED_EXTERNAL = {
     # the identity of a replayed witness (concrete.replay)
     "hashlib",
 }
-FORBIDDEN_TEXT = ("qemu", "ubsan", "ground_truth", "eqbench", "newv", "/eq/", "/neq/", "expected_verdict")
+FORBIDDEN_TEXT = (
+    "qemu", "ubsan", "ground_truth", "eqbench", "newv", "/eq/", "/neq/", "expected_verdict",
+    # the F0 probe and its evaluation-only labels (#331)
+    "f0probe", "ub_confirmed", "valid_by_construction",
+)
 
 
 def _imports(path):
@@ -46,6 +50,8 @@ def test_the_modules_exist():
     assert {
         "run_observer.py", "abi_conformance.py", "recording.py", "concrete_executor.py", "concrete_worker.py",
         "value_monitor.py", "ieee.py", "userops.py", "elf_sections.py",
+        # the UB monitoring table (#331): derived from the run's result only
+        "ub_monitor.py",
     } <= names
 
 

@@ -55,6 +55,29 @@ in order.  Nothing is inferred from the bits themselves.
 Memory at start.  The loaded image is defined; so is memory the ELF file
 defines as zero at program start (``RunSetup.zero_initialized_ranges``,
 ``concrete.elf_sections``), which is writable program data like ``.data``.
+
+Input-validity rules (#331, F0).  When the executor reports the program facts
+they read (``RunSetup.ub_rule_facts``: Ghidra's function entries, the
+read-only and external blocks, the return-address register and the
+callee-saved registers whose entry value is the caller's), the observer also
+
+* marks the bound argument bytes as inputs and those callee-saved registers'
+  entry values (``ValueOrigin``, ``concrete.value_monitor``);
+* follows the stack pointer and the return-address register by their values
+  (it asks for the output of every operation that writes them);
+* keeps a shadow stack of the return addresses the run's CALL / CALLIND left,
+  and checks every RETURN target against it and every CALLIND target against
+  the function entries;
+* classifies every load and store address by its region (a block of the
+  program, the external block, the stack window, nowhere), its marks (an
+  input, a stack or image address) and, for an address no input decides,
+  whether one operation's offset changes during the run;
+* at the end of every instruction, checks its stack accesses against the
+  lower of the stack pointer before and after it.
+
+What it finds becomes hazards (refusals) and rule events (``ub_rule_events``),
+and ``concrete.ub_monitor`` derives the run's monitor record from them.  A run
+whose facts or values the rules lacked is not ``ub_rules_tracked``.
 """
 
 from __future__ import annotations
@@ -72,7 +95,9 @@ from scripts.function_tracer_pcode.concrete.executor import (
 from scripts.function_tracer_pcode.concrete.observation import FpFormat, ObservedRegister
 from scripts.function_tracer_pcode.concrete.userops import UseropEffect
 from scripts.function_tracer_pcode.concrete.value_monitor import (
+    ENTRY_ORIGIN,
     FP_OPS as FP_MONITORED_OPERATIONS,
+    INPUT_ORIGIN,
     INTEGER_VALUE_OPS,
     NO_REQUEST,
     POINTER_BYTES,
@@ -85,6 +110,9 @@ UNIQUE_SPACE = "unique"
 CONST_SPACE = "const"
 PAGE_BYTES = 4096
 DEFAULT_WRITE_PAGE_LIMIT = 4096   # 16 MiB written by one run
+# The stack's region around the stack pointer at entry (#331): an address in
+# it is a stack address by value (the image and the stack are placed far apart).
+STACK_WINDOW_BYTES = 1 << 26
 
 # Operations that produce a floating-point value of their output's size.
 FP_VALUE_OPERATIONS = frozenset({
@@ -158,6 +186,20 @@ class RunSetup:
     # executor did not report them (a version 2 trace), and then the run is
     # not ``address_provenance_tracked``.
     image_ranges: Tuple[Tuple[int, int], ...] = ()
+    # The program facts the input-validity rules read (#331): set by an
+    # executor that reports them (a version 4 trace).  Without them the rules
+    # do not run and no run is ``ub_rules_tracked``.
+    ub_rule_facts: bool = False
+    # Entries of the functions Ghidra knows (not external ones), sorted.
+    function_entries: Tuple[int, ...] = ()
+    # Blocks that are neither writable nor code (``.rodata``), and the blocks
+    # of external symbols (``(start, end)``).
+    read_only_ranges: Tuple[Tuple[int, int], ...] = ()
+    external_ranges: Tuple[Tuple[int, int], ...] = ()
+    # The ABI's return-address register and the callee-saved registers whose
+    # entry value the function may only move (``AbiModel.entry_value_registers``).
+    return_address_register: str = ""
+    entry_value_registers: Tuple[str, ...] = ()
 
     def register(self, name: str) -> Optional[RegisterFact]:
         for fact in self.registers:
@@ -211,8 +253,9 @@ class RunObserver:
         self._writable_reads: Set[int] = set()
         self._observed: Tuple[Tuple[str, ObservedRegister], ...] = ()
         self._writable = tuple(setup.writable_image_ranges) + tuple(setup.zero_initialized_ranges)
+        self._rules = bool(setup.ub_rule_facts)
         self._monitor = ValueMonitor(
-            setup.big_endian, setup.processor, setup.c_int_bytes, setup.image_ranges
+            setup.big_endian, setup.processor, setup.c_int_bytes, setup.image_ranges, ub_rules=self._rules
         )
         self._monitor_step = -1
         self._userop_value: Optional[int] = None
@@ -229,6 +272,40 @@ class RunObserver:
             if fact is not None:
                 count = request.entry_state.defined_byte_count(name) or fact.size
                 self._monitor.seed(REGISTER_SPACE, fact.offset, fact.size, count, HazardKind(kind))
+        if self._rules:
+            self._rules_init(setup, request)
+
+    def _rules_init(self, setup: RunSetup, request: ExecutionRequest) -> None:
+        state = request.entry_state
+        self._entry_sp = state.stack_pointer
+        self._sp = state.stack_pointer
+        self._sp_start = state.stack_pointer
+        # (return address the call left, or None when it was not reported; stack pointer at the call)
+        self._calls: List[Tuple[Optional[int], int]] = []
+        self._pending_control: Optional[str] = None
+        self._pending_output: Optional[str] = None
+        self._return_address_written: Optional[Tuple[int, int]] = None
+        self._stack_accesses: List[Tuple[int, int, str]] = []
+        self._offsets: Dict[Tuple[int, int], int] = {}
+        self._op_index = -1
+        self._rules_complete = True
+        self._entries = frozenset(setup.function_entries) | frozenset(self._externals)
+        defined = dict(state.defined_bytes)
+        for name, count in defined.items():
+            fact = setup.register(name)
+            if fact is not None:
+                self._monitor.seed(REGISTER_SPACE, fact.offset, fact.size, min(count, fact.size), INPUT_ORIGIN)
+        present = {name for name, _ in state.registers}
+        for name in setup.entry_value_registers:
+            fact = setup.register(name)
+            if fact is not None and name in present and name not in defined:
+                self._monitor.seed(REGISTER_SPACE, fact.offset, fact.size, fact.size, ENTRY_ORIGIN)
+        sp = setup.register(setup.stack_pointer)
+        ra = setup.register(setup.return_address_register) if setup.return_address_register else None
+        self._sp_fact = sp
+        self._ra_fact = ra
+        if sp is None or ra is None:
+            self._rules_complete = False
 
     # ------------------------------------------------------------ helpers
 
@@ -251,6 +328,127 @@ class RunObserver:
     def stopped(self) -> Optional[Termination]:
         return self._termination
 
+    # ------------------------------------------------- input-validity rules
+
+    @staticmethod
+    def _writes(op: OpDescriptor, fact: Optional[RegisterFact]) -> Optional[bool]:
+        """Whether ``op`` writes the register (``None``: part of it only)."""
+        out = op.output
+        if fact is None or out is None or out.space != REGISTER_SPACE:
+            return False
+        if out.offset + out.size <= fact.offset or fact.offset + fact.size <= out.offset:
+            return False
+        return out.offset == fact.offset and out.size == fact.size
+
+    def _settle_output(self) -> None:
+        if self._pending_output is not None:
+            # the executor did not report a value the rules asked for
+            self._pending_output = None
+            self._rules_complete = False
+
+    def _activation_stack_pointer(self) -> int:
+        return self._calls[-1][1] if self._calls else self._entry_sp
+
+    def _from_entry(self, value: int) -> int:
+        """``value`` relative to the entry stack pointer, as a signed 64-bit distance
+        (a stack pointer moved down past address 0 by a huge allocation stays below)."""
+        half = 1 << (8 * POINTER_BYTES - 1)
+        return ((value - self._entry_sp + half) & ((1 << (8 * POINTER_BYTES)) - 1)) - half
+
+    def _instruction_end(self) -> None:
+        """The stack accesses of the instruction that ended, against its stack pointer."""
+        low = min(self._from_entry(self._sp_start), self._from_entry(self._sp))
+        for address, size, where in self._stack_accesses:
+            if self._from_entry(address) < low:
+                self._hazard(HazardKind.DEAD_STACK_ACCESS, f"{where} below sp {self._entry_sp + low:#x}")
+        self._stack_accesses = []
+
+    def _control(self, address: int) -> None:
+        """The target of the indirect call / return of the instruction that ended."""
+        pending, self._pending_control = self._pending_control, None
+        if pending == "CALLIND":
+            if address in self._entries:
+                self._monitor.event("INDIRECT_CALL")
+            else:
+                self._hazard(HazardKind.CALL_TARGET_NOT_KNOWN_ENTRY, f"{address:#x}{self._where()}")
+            return
+        if pending != "RETURN":
+            return
+        frames = self._calls
+        expected = frames[-1][0] if frames else self._request.entry_state.return_address
+        if frames and expected is None:
+            frames.pop()
+            self._monitor.event("RETURN_UNCHECKED")
+            return
+        if address == expected:
+            if frames:
+                frames.pop()
+            self._monitor.event("RETURN")
+            return
+        outer = [index for index, frame in enumerate(frames[:-1]) if frame[0] == address]
+        if outer or (frames and address == self._request.entry_state.return_address):
+            del frames[(outer[-1] if outer else 0):]
+            self._monitor.event("RETURN_PAST_FRAMES")
+            return
+        self._hazard(HazardKind.RETURN_TARGET_MISMATCH, f"{address:#x} expected {expected:#x}{self._where()}")
+        if frames:
+            frames.pop()
+
+    def _classify_access(self, op: OpDescriptor, space: str, address: int, size: int, store: bool) -> None:
+        """Apply the address rules to one load / store (``store``: a store)."""
+        if not self._rules or space != self._setup.memory_space:
+            return
+        marks = self._monitor.marks(op.inputs[1])
+        from_input = INPUT_ORIGIN in marks
+        stack_mark = HazardKind.STACK_ADDRESS in marks
+        image_mark = HazardKind.IMAGE_ADDRESS in marks
+        end = address + size
+        where = f"{'STORE' if store else 'LOAD'} {address:#x}{self._where()}"
+        self._monitor.event("MEMORY_ACCESS")
+        if any(start < end and address < stop for start, stop in self._setup.external_ranges):
+            self._hazard(HazardKind.ADDRESS_OUTSIDE_PROGRAM_STORAGE, f"{where} (external block)")
+            return
+        if _in_ranges(address, self._setup.image_ranges):
+            if store:
+                if any(start < end and address < stop for start, stop in self._setup.read_only_ranges):
+                    self._hazard(HazardKind.READ_ONLY_IMAGE_WRITE, where)
+                else:
+                    self._monitor.event("IMAGE_STORE")
+            if from_input:
+                self._hazard(HazardKind.INPUT_DEPENDENT_ADDRESS, where)
+            elif stack_mark and not image_mark:
+                self._hazard(HazardKind.UNESTABLISHED_ADDRESS_BASE, where)
+            else:
+                self._offset(address, stack=False, where=where)
+            return
+        if self._entry_sp - STACK_WINDOW_BYTES <= address < self._entry_sp + STACK_WINDOW_BYTES:
+            if stack_mark:
+                if end > self._entry_sp:
+                    self._hazard(HazardKind.CALLER_FRAME_ACCESS, where)
+                else:
+                    self._stack_accesses.append((address, size, where))
+                    self._monitor.event("STACK_ACCESS")
+            if from_input:
+                self._hazard(HazardKind.INPUT_DEPENDENT_ADDRESS, where)
+            elif not stack_mark:
+                self._hazard(HazardKind.UNESTABLISHED_ADDRESS_BASE, where)
+            elif end <= self._entry_sp:
+                self._offset(address, stack=True, where=where)
+            return
+        self._hazard(HazardKind.ADDRESS_OUTSIDE_PROGRAM_STORAGE, where)
+
+    def _offset(self, address: int, *, stack: bool, where: str) -> None:
+        """Whether this operation's offset (to its frame, or its address) changed."""
+        key = (self._address or 0, self._op_index)
+        relative = address - self._activation_stack_pointer() if stack else address
+        first = self._offsets.setdefault(key, relative)
+        if first == relative:
+            return
+        if stack and self._monitor.input_branch_seen:
+            self._hazard(HazardKind.VARYING_STACK_OFFSET_AFTER_INPUT_BRANCH, where)
+        else:
+            self._monitor.event("VARYING_STACK_OFFSET" if stack else "VARYING_IMAGE_OFFSET")
+
     # ------------------------------------------------------------- events
 
     def _check_no_pending(self) -> Optional[Termination]:
@@ -267,6 +465,11 @@ class RunObserver:
             return self._termination
         if self._check_no_pending() is not None:
             return self._termination
+        if self._rules:
+            self._settle_output()
+            self._instruction_end()
+            self._control(address)
+            self._sp_start = self._sp
         if address == self._request.entry_state.return_address:
             return self._stop(Termination.RETURNED, "")
         if self._steps >= self._request.step_limit:
@@ -302,7 +505,10 @@ class RunObserver:
         op = self._current_op(index)
         if op is None:
             return NO_REQUEST
-        return self._monitor.value_request(index, op)
+        request = self._monitor.value_request(index, op)
+        if self._rules and (self._writes(op, self._sp_fact) is not False or self._writes(op, self._ra_fact) is not False):
+            return ValueRequest(request.inputs, True)
+        return request
 
     def op(self, index: int, values: Optional[Tuple[int, ...]] = None) -> Optional[Termination]:
         """Operation ``index`` of the current instruction is about to run.
@@ -319,6 +525,8 @@ class RunObserver:
             return self._stop(Termination.EXECUTOR_ERROR, f"no P-code for operation {index}{self._where()}")
         self._counts[op.mnemonic] = self._counts.get(op.mnemonic, 0) + 1
         self._userop_value = None
+        if self._rules:
+            self._rules_op(index, op)
         outcome = self._monitor.execute(index, op, values, self._where())
         if op.mnemonic == USER_OPERATION:
             if outcome is None or outcome.effect is UseropEffect.UNSUPPORTED:
@@ -349,10 +557,39 @@ class RunObserver:
         self._apply(op)
         return None
 
+    def _rules_op(self, index: int, op: OpDescriptor) -> None:
+        self._settle_output()
+        self._op_index = index
+        for name, fact in (("sp", self._sp_fact), ("ra", self._ra_fact)):
+            writes = self._writes(op, fact)
+            if writes is None:
+                self._rules_complete = False        # a part of the register: not followed
+            elif writes:
+                self._pending_output = name
+        if op.mnemonic in ("CALL", "CALLIND"):
+            written = self._return_address_written
+            returns_to = written[1] if written is not None and written[0] == self._steps else None
+            self._calls.append((returns_to, self._sp))
+            if op.mnemonic == "CALLIND":
+                self._pending_control = "CALLIND"
+        elif op.mnemonic == "RETURN":
+            self._pending_control = "RETURN"
+
     def op_output(self, value: int) -> None:
         """The value the last operation wrote (when ``value_request`` asked for it)."""
         if self._termination is not None:
             return
+        if self._rules and self._pending_output is not None:
+            pending, self._pending_output = self._pending_output, None
+            value64 = value & ((1 << (8 * POINTER_BYTES)) - 1)
+            if pending == "sp":
+                self._sp = value64
+                if self._from_entry(value64) > 0:
+                    self._hazard(HazardKind.STACK_POINTER_ABOVE_ENTRY, f"sp={value64:#x}{self._where()}")
+                else:
+                    self._monitor.event("STACK_POINTER_WRITE")
+            else:
+                self._return_address_written = (self._steps, value64)
         self._monitor.output(value)
 
     def userop_value(self) -> Optional[int]:
@@ -369,6 +606,7 @@ class RunObserver:
             return self._stop(Termination.EXECUTOR_ERROR, f"load without its LOAD operation{self._where()}")
         if space == self._setup.memory_space:
             self._note_writable_read(address, size)
+        self._classify_access(op, space, address, size, store=False)
         self._monitor.address(op, self._where(), address)
         self._monitor.load(op, space, address, size)
         for significance in range(size):
@@ -398,6 +636,7 @@ class RunObserver:
             for byte in range(address, end):
                 if _in_ranges(byte, self._writable):
                     self._written_writable.add(byte)
+        self._classify_access(op, space, address, size, store=True)
         self._monitor.address(op, self._where(), address)
         self._monitor.store(op, space, address, size, self._where())
         value = op.inputs[2]
@@ -428,6 +667,9 @@ class RunObserver:
         """Register values at return: the observed registers and the stack pointer."""
         if self._termination is not Termination.RETURNED:
             return
+        if self._rules:
+            self._settle_output()
+            self._instruction_end()
         by_name = dict(values)
         stack = by_name.get(self._setup.stack_pointer)
         if stack is None or stack != self._request.entry_state.stack_pointer:
@@ -551,4 +793,9 @@ class RunObserver:
             monitor_events=tuple(sorted(self._monitor.counters.items())),
             integer_overflows=self._monitor.overflows(),
             detail=self._detail,
+            ub_rules_tracked=(
+                self._rules and self._rules_complete and self._pending_output is None
+                and self._monitor.origin_complete
+            ),
+            ub_rule_events=tuple(sorted(self._monitor.rule_events.items())) if self._rules else (),
         )
