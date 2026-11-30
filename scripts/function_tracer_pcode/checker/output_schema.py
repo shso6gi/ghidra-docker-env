@@ -147,6 +147,21 @@ def conditional_receipt_max_bytes(policy: JsonEncodingPolicy) -> int:
     return policy.object_bytes(members)
 
 
+def concrete_evidence_max_bytes() -> int:
+    """The concrete evidence column's byte bound (Issue #336).
+
+    The record is measured under the widest encoding (ASCII escapes, spaced
+    separators: ``proof.concrete_evidence.encoded_size``) and is never issued
+    above ``CONCRETE_EVIDENCE_MAX_BYTES``, so that is a bound under every policy.
+    """
+
+    from scripts.function_tracer_pcode.authority.domains.concrete_evidence import (
+        concrete_evidence_column_max_bytes,
+    )
+
+    return concrete_evidence_column_max_bytes()
+
+
 def obligation_scope_max_bytes(policy: JsonEncodingPolicy) -> int:
     """obligation scope の記録 1 つの byte の上限（Issue #325。`ObligationScopeRecord.to_json`）。
 
@@ -333,6 +348,8 @@ def authority_field_bounds(policy: JsonEncodingPolicy = RESULT_JSON_POLICY) -> D
                    f"fixed members + ≤ {MAX_RELATION_ROWS} cause scopes (Issue #325)"),
         FieldBound("conditional_obligation_scope", obligation_scope_max_bytes(policy),
                    f"fixed members + ≤ {MAX_RELATION_ROWS} cause scopes (Issue #325)"),
+        FieldBound("conditional_concrete_evidence", concrete_evidence_max_bytes(),
+                   "one concrete evidence record, never issued above its bound (Issue #336)"),
         FieldBound("c_active_base", _array_bytes(
             policy, MAX_RELATION_ROWS, row_max_bytes(C_ACTIVE_BASE_ROW, policy),
         ), f"≤ {MAX_RELATION_ROWS} relation rows",

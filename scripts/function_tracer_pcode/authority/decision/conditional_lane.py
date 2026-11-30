@@ -72,6 +72,8 @@ from scripts.function_tracer_pcode.authority.decision.conditional import (
     finalize_conditional_decision_with_scope,
 )
 from scripts.function_tracer_pcode.authority.decision.decision import DecisionReceipt
+from scripts.function_tracer_pcode.authority.domains.concrete_evidence import check_concrete_issuance
+from scripts.function_tracer_pcode.core.fact_reliance import ReliesOn
 
 
 #: 外部 callee 仮定 + UF モデルが置き換える active cause の reason id。
@@ -465,8 +467,10 @@ def issue_conditional_decision_with_scope(
     """proof artifact を conditional 列の ``ConditionalDecisionReceipt`` にする。
 
     返り値は receipt と、その導出に使った obligation scope の記録（Issue #325）の組
-    （``ConditionalDecisionFinalization``）。``concrete_reliance`` は具体実行の反例が依存した
-    事実の閉包（``core.fact_reliance.ReliesOn``。``None`` は全事実）。
+    （``ConditionalDecisionFinalization``）。具体実行の反例が依存した事実の閉包は、その証拠
+    レコードの ``reliance``（Issue #336）。``concrete_reliance`` を渡すなら、それと同じでなければならない。
+    具体実行の artifact は、concrete domain の発行条件（``check_concrete_issuance``）をすべて
+    満たすときだけ使える（満たさない artifact を渡すのは呼び出し側の誤り: ``ValueError``）。
 
     decisive でない artifact でも receipt は出す（conditional_outcome は
     ``UNKNOWN``）。無条件 receipt / projection / 結果には触れない。
@@ -505,6 +509,21 @@ def issue_conditional_decision_with_scope(
         if concrete_artifact.decisive:
             if concrete_artifact.proof_kind != _CONCRETE_PROOF_KIND_NAME:
                 raise ValueError(f"unknown concrete proof kind: {concrete_artifact.proof_kind}")
+            # Issue #336: only a record that meets every issuance condition backs the
+            # column (the one check is the concrete domain's); its reliance is the record's
+            issuance = check_concrete_issuance(
+                concrete_artifact, result_occurrence_id=projection.result_occurrence_id,
+            )
+            if not issuance.issuable:
+                raise ValueError(
+                    "a concrete artifact that fails its issuance conditions backs no conditional verdict: "
+                    + ",".join(condition.value for condition in issuance.failed)
+                )
+            if concrete_reliance is not None and (
+                type(concrete_reliance) is not ReliesOn or concrete_reliance.digest != concrete_artifact.reliance.digest
+            ):
+                raise ValueError("a concrete artifact's reliance is its evidence record's")
+            concrete_reliance = concrete_artifact.reliance
             decisive.append((
                 ConditionalDecisiveProofKind.CONDITIONAL_CONCRETE_COUNTEREXAMPLE,
                 concrete_artifact.artifact_digest,
@@ -700,8 +719,9 @@ def _return_width_target(target: Any) -> Tuple[Optional[int], Tuple[int, ...]]:
 def _run_concrete_proof(
     result: Any, analyses: Tuple[Any, Any], concrete_subjects: Any, options: Any, projection: Any = None,
 ) -> Any:
-    """solver の witness を両 binary で再生した proof artifact（Issue #18 C2）と、その artifact が
-    依存した事実の閉包（Issue #325。subject の fact handle の閉包）の組。"""
+    """solver の witness を両 binary で再生した proof artifact（Issue #18 C2）。差を確定したら、
+    その証拠レコードは projection の pair occurrence に結び付く（Issue #336）。依存した事実の閉包は
+    レコードが持つ（``artifact.reliance``）。"""
 
     from scripts.function_tracer_pcode.proof.concrete_counterexample import (
         CONCRETE_BUDGET_EXHAUSTED,
@@ -709,7 +729,6 @@ def _run_concrete_proof(
         ConcreteCounterexampleArtifact,
         run_concrete_counterexample_proof,
         solver_witnesses,
-        subject_reliance,
     )
 
     witnesses = solver_witnesses(result)
@@ -717,28 +736,46 @@ def _run_concrete_proof(
     if witnesses and budget is None:
         return ConcreteCounterexampleArtifact._create(
             witness_count=len(witnesses), non_decisive_reasons=(CONCRETE_NO_DEADLINE,)
-        ), subject_reliance(None)
+        )
     if witnesses and budget <= 0:
         return ConcreteCounterexampleArtifact._create(
             witness_count=len(witnesses), non_decisive_reasons=(CONCRETE_BUDGET_EXHAUSTED,)
-        ), subject_reliance(None)
+        )
     subjects = (
         concrete_subjects(*analyses, observation_inputs=return_width_parity_inputs(projection, result))
         if witnesses else None
     )
     # Issue #325: the proof reads the analyses only through the subjects' fact
-    # handles; what it relied on is their closure.
+    # handles; what it relied on is their closure, recorded in the evidence (#336).
     return run_concrete_counterexample_proof(
         witnesses, subjects,
         budget_seconds=budget, step_limit=int(getattr(options, "step_limit", 0)),
-    ), subject_reliance(subjects)
+        result_occurrence_id=getattr(projection, "result_occurrence_id", None),
+    )
 
 
-def _concrete_diagnostic(artifact: Any) -> Mapping[str, Any]:
-    """結果に残す具体実行の記録（receipt が digest を bind する artifact の内容そのもの）。"""
+#: Where an issued concrete evidence record is written (Issue #336): the result's
+#: column, not the diagnostics (which may be truncated).
+CONCRETE_EVIDENCE_COLUMN = "conditional_concrete_evidence"
+
+
+def _concrete_diagnostic(artifact: Any, issuance: Any = None, *, issued: bool = False) -> Mapping[str, Any]:
+    """結果に残す具体実行の記録（receipt が digest を bind する artifact の内容と、bind しない試行・診断）。
+
+    発行に使った証拠レコードは結果の列（``CONCRETE_EVIDENCE_COLUMN``）に置き、ここには参照だけを残す
+    （同じ記録を 2 度書かない。診断の欄は切り詰められ得る）。発行条件の結果は authority の導出で、
+    記録の digest には入らない。
+    """
 
     record = dict(artifact.to_json())
+    if issued and isinstance(record.get("evidence"), Mapping):
+        record["evidence"] = {
+            "column": CONCRETE_EVIDENCE_COLUMN,
+            "record_digest": record["evidence"].get("record_digest"),
+        }
     record["diagnostics"] = dict(artifact.diagnostics)
+    if issuance is not None:
+        record["issuance"] = dict(issuance.to_json())
     return record
 
 
@@ -794,21 +831,29 @@ def run_production_conditional_lane(
                 timeout=timeout,
                 debug=debug,
             )
-            concrete, concrete_reliance = (
+            concrete = (
                 _run_concrete_proof(result, (analysis1, analysis2), concrete_subjects, concrete_options, projection)
-                if concrete_enabled else (None, None)
+                if concrete_enabled else None
             )
             stopped = lane_ledger.pending_failure()
         if stopped is not None:
             # 計算の途中で限界 / 内部バグが記録され、どこかで握り潰された。結果は
             # 不完全なので conditional 列を作らない（fail closed。判定は確定済み）。
             return _stopped_lane_diagnostic(stopped.exception, swallowed=True)
-        extra = {} if concrete is None else {"concrete_replay": _concrete_diagnostic(concrete)}
-        if concrete is not None and concrete.decisive:
-            extra["concrete_proof_kind"] = concrete.proof_kind
-        concrete_decisive = concrete is not None and concrete.decisive
+        # Issue #336: a decisive concrete artifact backs the column only when its record
+        # meets every issuance condition (the concrete domain decides; otherwise diagnostics)
+        issuance = (
+            check_concrete_issuance(concrete, result_occurrence_id=projection.result_occurrence_id)
+            if concrete is not None and concrete.decisive else None
+        )
+        concrete_decisive = issuance is not None and issuance.issuable
         if concrete_decisive and assumption_set_receipt_bound_violation(tuple(concrete.assumption_set)):
             concrete_decisive = False
+        extra = {} if concrete is None else {
+            "concrete_replay": _concrete_diagnostic(concrete, issuance, issued=concrete_decisive),
+        }
+        if concrete is not None and concrete.decisive:
+            extra["concrete_proof_kind"] = concrete.proof_kind
         external_decisive = bool(artifact.assumption_set) and artifact.decisive
         if not artifact.assumption_set and not concrete_decisive:
             # view が立たなかった。conditional 列は作らない（fail closed）。
@@ -850,10 +895,12 @@ def run_production_conditional_lane(
             artifact=external,
             result=result,
             concrete_artifact=concrete if concrete_decisive else None,
-            concrete_reliance=concrete_reliance if concrete_decisive else None,
         )
         receipt = finalization.receipt
-        attach_conditional_decision(result, receipt, finalization.obligation_scope)
+        attach_conditional_decision(
+            result, receipt, finalization.obligation_scope,
+            concrete_evidence=concrete.evidence if concrete_decisive else None,
+        )
     except AnalysisLimitation as exc:
         # Issue #22 PR-22-D: lane は authority 確定の **後** に走る非 authoritative
         # な consumer。そこで上がった限界（式サイズ予算など）は lane 自身の台帳に

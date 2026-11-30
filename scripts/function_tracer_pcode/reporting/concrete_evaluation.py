@@ -62,7 +62,7 @@ from scripts.function_tracer_pcode.reporting.pair_outcomes import (
     normalized_sha256,
 )
 
-REPORT_SCHEMA = "concrete-evaluation-report-v2"
+REPORT_SCHEMA = "concrete-evaluation-report-v3"
 RUN_MANIFEST_FILE = "run_manifest.txt"
 
 EXIT_OK = 0
@@ -157,6 +157,8 @@ class PairFacts:
     lane_external_proof_kind: Optional[str] = None
     lane_seconds: Optional[float] = None
     concrete: Optional[Mapping[str, Any]] = None
+    #: Issue #336: the issued evidence record (the result's column), when there is one
+    concrete_evidence_column: Optional[Mapping[str, Any]] = None
     concrete_digest_ok: Optional[bool] = None
     blocking_reasons: Tuple[str, ...] = ()
     ground_truth: Optional[str] = None
@@ -176,8 +178,41 @@ class PairFacts:
 
     @property
     def replays(self) -> List[Mapping[str, Any]]:
-        replays = self.concrete_payload.get("replays")
+        attempts = (self.concrete or {}).get("attempts")
+        replays = attempts.get("replays") if isinstance(attempts, Mapping) else self.concrete_payload.get("replays")
         return [r for r in replays if isinstance(r, Mapping)] if isinstance(replays, list) else []
+
+    @property
+    def concrete_evidence(self) -> Optional[Mapping[str, Any]]:
+        """The evidence record (Issue #336): the result's column for an issued one,
+        else the record written with the replay (``None`` without one)."""
+        if isinstance(self.concrete_evidence_column, Mapping):
+            return self.concrete_evidence_column
+        evidence = (self.concrete or {}).get("evidence")
+        return evidence if isinstance(evidence, Mapping) and "core" in evidence else None
+
+    @property
+    def evidence_core(self) -> Mapping[str, Any]:
+        core = (self.concrete_evidence or {}).get("core")
+        return core if isinstance(core, Mapping) else {}
+
+    @property
+    def concrete_observation(self) -> Optional[Mapping[str, Any]]:
+        """The classification of a confirmed difference: the evidence's, else (a
+        refused one) the attempts', else (a record before #336) the payload's."""
+        for record in (
+            self.evidence_core.get("observation"),
+            ((self.concrete or {}).get("attempts") or {}).get("observation"),
+            self.concrete_payload.get("observation"),
+        ):
+            if isinstance(record, Mapping):
+                return record
+        return None
+
+    @property
+    def issuance(self) -> Optional[Mapping[str, Any]]:
+        issuance = (self.concrete or {}).get("issuance")
+        return issuance if isinstance(issuance, Mapping) else None
 
     @property
     def concrete_seconds(self) -> Optional[float]:
@@ -255,9 +290,14 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
         facts.lane_skipped = _text(lane.get("skipped"))
         facts.lane_external_proof_kind = _text(lane.get("proof_kind"))
         concrete = lane.get("concrete_replay")
+        column = payload.get("conditional_concrete_evidence")
+        if isinstance(column, Mapping):
+            facts.concrete_evidence_column = column
         if isinstance(concrete, Mapping):
             facts.concrete = concrete
-            facts.concrete_digest_ok = bool(verify_concrete_record(concrete))
+            facts.concrete_digest_ok = bool(verify_concrete_record(
+                concrete, evidence=column if isinstance(column, Mapping) else None,
+            ))
     timings = diagnostics.get("timings")
     boundary = timings.get("boundary_seconds") if isinstance(timings, Mapping) else None
     if isinstance(boundary, Mapping):
@@ -535,9 +575,17 @@ def pair_funnel_class(facts: PairFacts) -> Tuple[str, str]:
         return "lane_stopped", facts.lane
     payload = facts.concrete_payload
     if payload.get("proof_kind"):
+        issuance = facts.issuance
+        if issuance is not None and issuance.get("issuable") is False:
+            # Issue #336: confirmed, but the record meets not every issuance condition
+            return "confirmed_not_issued", "+".join(str(c) for c in issuance.get("failed") or ())
         return "confirmed", ""
     reasons = [str(r) for r in payload.get("non_decisive_reasons") or ()]
     first = reasons[0] if reasons else ""
+    if first in ("concrete_replay_nondeterministic", "concrete_replay_determinism_unchecked"):
+        return "confirmed_refused_determinism", first
+    if first == "concrete_replay_observation_conflict":
+        return "confirmed_refused_conflict", ""
     plan = str(payload.get("plan") or "")
     if first == no_witness:
         return "no_witness", ""
@@ -709,6 +757,51 @@ def concrete_differences(tree: Tree) -> Dict[str, Any]:
     }
 
 
+def input_validity(tree: Tree) -> Dict[str, Any]:
+    """The input-validity record of every confirmed difference (Issue #336).
+
+    Per level (V0 / V1), the counts under condition A (the level's rule: M1
+    closed and no trace on any row) and condition B (M1 closed only), so D16 can
+    compare both; the rows holding traces; whether each record was issued and,
+    if not, which conditions it failed.  A confirmed difference without a record
+    is counted as ``unrecorded`` (fail closed).
+    """
+
+    levels: Counter = Counter()
+    conditions: Counter = Counter()
+    trace_rows: Counter = Counter()
+    issued: Counter = Counter()
+    failed: Counter = Counter()
+    unrecorded = 0
+    for f in tree.facts.values():
+        if not f.concrete_decisive:
+            continue
+        validity = f.evidence_core.get("input_validity")
+        if not isinstance(validity, Mapping):
+            unrecorded += 1
+            continue
+        level = str(validity.get("level"))
+        levels[level] += 1
+        conditions[(f"A={validity.get('condition_a')}", f"B={validity.get('condition_b')}")] += 1
+        for side in validity.get("traces") or ():
+            for trace in side or ():
+                if isinstance(trace, list) and len(trace) == 3:
+                    trace_rows["/".join(str(x) for x in trace)] += 1
+        issuance = f.issuance or {}
+        issued[(level, str(issuance.get("issuable")), str(f.conditional))] += 1
+        for condition in issuance.get("failed") or ():
+            failed[str(condition)] += 1
+    return {
+        "confirmed_with_record": sum(levels.values()),
+        "unrecorded": unrecorded,
+        "levels": dict(sorted(levels.items())),
+        "conditions": {"/".join(k): v for k, v in sorted(conditions.items())},
+        "trace_rows": dict(trace_rows.most_common()),
+        "issued_by_level": {"/".join(k): v for k, v in sorted(issued.items())},
+        "failed_conditions": dict(sorted(failed.items())),
+    }
+
+
 def observation(tree: Tree) -> Dict[str, Any]:
     """The return-observation classification of the confirmed differences (Issue #327).
 
@@ -728,7 +821,7 @@ def observation(tree: Tree) -> Dict[str, Any]:
         confirmed = f.concrete_decisive or CONCRETE_OBSERVATION_CONFLICT in (payload.get("non_decisive_reasons") or ())
         if not confirmed:
             continue
-        record = payload.get("observation")
+        record = f.concrete_observation
         (classified if isinstance(record, Mapping) else unclassified).append((f, record))
     ranges: Counter = Counter()
     elements: Counter = Counter()
@@ -956,6 +1049,7 @@ def build_report_from_trees(baseline: Tree, treatment: Tree, allowed: Sequence[s
         "against_baseline": against_baseline(baseline, treatment),
         "concrete_differences": concrete_differences(treatment),
         "observation": observation(treatment),
+        "input_validity": input_validity(treatment),
         "blocked": blocked(treatment),
         "funnel": funnel(treatment),
         "cost": cost(baseline, treatment),

@@ -94,14 +94,25 @@ def attach_obligation_scope(result: Any, record: Any) -> Any:
     return result
 
 
-def attach_conditional_decision(result: Any, receipt: Any, obligation_scope: Any = None) -> Any:
+def attach_conditional_decision(
+    result: Any, receipt: Any, obligation_scope: Any = None, concrete_evidence: Any = None,
+) -> Any:
     """Install the conditional column without touching the unconditional one.
 
     ``is_equivalent``, ``final_outcome`` and ``decision_receipt`` keep the
     values the unconditional lane gave them; a conditional proof can only ever
     add a separate column.  ``obligation_scope`` is the record the conditional
     receipt was derived with (Issue #325), joined to that receipt.
+    ``concrete_evidence`` is the concrete evidence record a concrete proof of the
+    column rests on (Issue #336), bound to the same pair occurrence.
     """
+    column = None
+    if concrete_evidence is not None:
+        from scripts.function_tracer_pcode.authority.domains.concrete_evidence import ConcreteEvidenceColumn
+
+        column = ConcreteEvidenceColumn.from_record(
+            concrete_evidence, result_occurrence_id=receipt.result_occurrence_id,
+        )
     payload = conditional_decision_receipt_payload(receipt)
     if obligation_scope is not None:
         obligation_scope_payload(obligation_scope, receipt=receipt)
@@ -118,6 +129,8 @@ def attach_conditional_decision(result: Any, receipt: Any, obligation_scope: Any
     result.conditional_outcome = payload["conditional_outcome"]
     if obligation_scope is not None:
         result.conditional_obligation_scope = obligation_scope
+    if column is not None:
+        result.conditional_concrete_evidence = column
     return result
 
 
