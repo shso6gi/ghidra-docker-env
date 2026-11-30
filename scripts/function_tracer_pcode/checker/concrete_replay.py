@@ -17,6 +17,8 @@ programs are recordings -- never opens an executor.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
 from scripts.function_tracer_pcode.core.fact_reliance import (
@@ -32,6 +34,7 @@ from scripts.function_tracer_pcode.core.signature import is_pointer_data_type
 from scripts.function_tracer_pcode.proof.concrete_counterexample import (
     ConcreteSideFacts,
     ConcreteSubject,
+    ExecutionBasisFacts,
     LazyObservationFacts,
     MonitorPermitFacts,
     ReturnObservationFacts,
@@ -116,25 +119,74 @@ def _entry(analysis: Any) -> Optional[int]:
 #: The producer site of the side facts (the one module that reads an analysis for
 #: the concrete proof; Issue #325).
 SIDE_FACTS_PRODUCER_SITE = "checker.concrete_replay.concrete_side_facts"
-#: Why the side facts' provenance is unrecorded: the analysis may come from a
-#: type-hypothesis re-analysis phase, and which one is not recorded yet (E3).
+#: Why the side facts' provenance is unrecorded: no execution basis was given, or
+#: the analysis does not say which type hypotheses it carries (Issue #336).
 SIDE_FACTS_UNRECORDED_REASON = "analysis_phase_and_type_hypothesis_not_recorded"
+#: The rule the side facts are derived with: the return analysis of Ghidra's
+#: decompilation of the entry (its parameter records, return storage and type).
+SIDE_FACTS_RULE = "return_analysis_signature_v1"
+#: The producer site of the execution basis facts (Issue #336).
+EXECUTION_FACTS_PRODUCER_SITE = "checker.concrete_replay.execution_basis_facts"
 
 
-def concrete_side_facts(analysis: Any, side: FactSide) -> ConcreteSideFacts:
+def type_hypothesis_handle(analysis: Any, side: FactSide) -> Optional[FactHandle]:
+    """The ``TYPE_HYPOTHESIS`` leaf of an analysis that carries signature
+    hypotheses (a retry phase re-analysed it under them), or ``None`` when it
+    carries none.  Raises ``LookupError`` when the analysis does not say."""
+    hypotheses = getattr(analysis, "signature_hypotheses", None)
+    if not isinstance(hypotheses, (list, tuple)):
+        raise LookupError("the analysis does not record its signature hypotheses")
+    if not hypotheses:
+        return None
+    encoded = json.dumps(list(hypotheses), sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return FactHandle(
+        FactKind.TYPE_HYPOTHESIS, FactTarget(side, FactSlot.FUNCTION),
+        provenance=FactProvenance.leaf(
+            producer_site=SIDE_FACTS_PRODUCER_SITE, origin=f"signature_hypotheses:{len(hypotheses)}:{digest}",
+        ),
+        value=len(hypotheses),
+    )
+
+
+def analysis_provenance(analysis: Any, side: FactSide, execution: Optional[Mapping[FactKind, FactHandle]]) -> FactProvenance:
+    """Where an analysis' facts come from (Issue #336).
+
+    The return analysis reads Ghidra's decompilation of the entry, which reads
+    the program image, Ghidra's code model and the compiler specification (the
+    ABI model): those leaves are its upstream.  A retry phase that re-analysed
+    the function under signature hypotheses adds their ``TYPE_HYPOTHESIS`` leaf
+    (the hypotheses may come from a symbolic result, e.g. the SAT return-type
+    fix).  Without an execution basis, or when the analysis does not record its
+    hypotheses, the provenance is unrecorded (every fact, fail closed).
+    """
+    if execution is None:
+        return FactProvenance.unrecorded(producer_site=SIDE_FACTS_PRODUCER_SITE, reason=SIDE_FACTS_UNRECORDED_REASON)
+    try:
+        hypothesis = type_hypothesis_handle(analysis, side)
+    except LookupError:
+        return FactProvenance.unrecorded(producer_site=SIDE_FACTS_PRODUCER_SITE, reason=SIDE_FACTS_UNRECORDED_REASON)
+    upstream = [execution[FactKind.PROGRAM_IMAGE], execution[FactKind.PROGRAM_CODE_MODEL], execution[FactKind.ABI_MODEL]]
+    if hypothesis is not None:
+        upstream.append(hypothesis)
+    return FactProvenance.derived(producer_site=SIDE_FACTS_PRODUCER_SITE, rule=SIDE_FACTS_RULE, upstream=upstream)
+
+
+def concrete_side_facts(
+    analysis: Any, side: FactSide, execution: Optional[Mapping[FactKind, FactHandle]] = None,
+) -> ConcreteSideFacts:
     """The facts the concrete proof reads of one side's analysis, as fact handles.
 
     This is the only place the concrete proof's inputs touch an analysis
     object.  The values are what ``proof.concrete_counterexample`` used to read
     directly (the parameter records, the return storage descriptor and the
-    return's pointer class).  Their provenance is **unrecorded**: the analysis
-    may be a type-hypothesis re-analysis whose phase is not recorded, so the
-    evidence relies on every fact until the phase is recorded (fail-closed).
+    return's pointer class).  Their provenance (Issue #336) is derived from the
+    side's execution basis and, when the analysis carries signature
+    hypotheses, their ``TYPE_HYPOTHESIS`` leaf; without ``execution`` it is
+    unrecorded (every fact, fail closed).
     """
 
-    provenance = FactProvenance.unrecorded(
-        producer_site=SIDE_FACTS_PRODUCER_SITE, reason=SIDE_FACTS_UNRECORDED_REASON,
-    )
+    provenance = analysis_provenance(analysis, side, execution)
     facts = getattr(analysis, "return_abi_facts", None) or {}
     descriptor = facts.get("return_storage_descriptor") or None
     is_pointer = bool(is_pointer_data_type(
@@ -256,6 +308,7 @@ def return_observation_facts(
     program_facts: Any,
     side: FactSide,
     smt_parity: Optional[Mapping[str, Any]],
+    parity_provenance: Optional[FactProvenance] = None,
 ) -> ReturnObservationFacts:
     """The evidence about one side's return observation (Issue #327), as fact handles.
 
@@ -282,7 +335,9 @@ def return_observation_facts(
     else:
         parity_handle = FactHandle(
             FactKind.RETURN_PAYLOAD_WIDTH, target,
-            provenance=FactProvenance.unrecorded(
+            # an annotation of an assumed element (never relied on): its provenance is the
+            # analysis the return-width proof ran on (Issue #336), else unrecorded
+            provenance=parity_provenance or FactProvenance.unrecorded(
                 producer_site=OBSERVATION_FACTS_PRODUCER_SITE, reason=SMT_PARITY_UNRECORDED_REASON,
             ),
             value=dict(smt_parity),
@@ -338,14 +393,21 @@ def open_concrete_subjects(
             subjects.append(f"{abi.reason.value}:{abi.detail}"[:200])
             continue
         parity = smt_parity_of_side(observation_inputs, side, analysis)
+        # Issue #336: the facts every run of this side rests on; the analysis'
+        # facts derive from them
+        execution = program_fact_handles(executor.program_facts, abi, side, EXECUTION_FACTS_PRODUCER_SITE)
+        side_facts = concrete_side_facts(analysis, side, execution)
+        parity_provenance = side_facts.parameters.provenance
         subjects.append(ConcreteSubject(
             executor, abi, entry, executor.register_location, executor.program_facts,
-            concrete_side_facts(analysis, side),
+            side_facts,
             LazyObservationFacts(
-                lambda program=program, entry=entry, abi=abi, facts=executor.program_facts, side=side, parity=parity:
-                return_observation_facts(program, entry, abi, facts, side, parity)
+                lambda program=program, entry=entry, abi=abi, facts=executor.program_facts, side=side, parity=parity,
+                parity_provenance=parity_provenance:
+                return_observation_facts(program, entry, abi, facts, side, parity, parity_provenance)
             ),
             monitor_permit_facts(executor.program_facts, abi, side),
+            ExecutionBasisFacts(execution),
         ))
     return subjects[0], subjects[1]
 

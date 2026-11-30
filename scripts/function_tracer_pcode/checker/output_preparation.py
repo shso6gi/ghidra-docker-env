@@ -524,6 +524,8 @@ def _read_by_function(name: str, result: Any, options: OutputOptions) -> Any:
         return _obligation_scope(result, options)
     if name == "conditional_obligation_scope":
         return _conditional_obligation_scope(result, options)
+    if name == "conditional_concrete_evidence":
+        return _conditional_concrete_evidence(result, options)
     if name == "unknown_recovery_backlog":
         return _unknown_recovery_backlog(result, options)
     if name == "diagnostics":
@@ -644,6 +646,26 @@ def _conditional_obligation_scope(r: Any, _o: OutputOptions) -> Any:
     return obligation_scope_payload(record, receipt=receipt)
 
 
+def _conditional_concrete_evidence(r: Any, _o: OutputOptions) -> Any:
+    """Issue #336: the concrete evidence record the conditional column rests on."""
+
+    from scripts.function_tracer_pcode.authority.decision.conditional import ConditionalDecisionReceipt
+    from scripts.function_tracer_pcode.authority.domains.concrete_evidence import (
+        ConcreteEvidenceColumn,
+        concrete_evidence_payload,
+    )
+
+    record = live_values.attribute(r, "conditional_concrete_evidence")
+    if record is None:
+        return ABSENT
+    if not package_instance(record, ConcreteEvidenceColumn):
+        raise TypeError("the concrete evidence column requires an exact ConcreteEvidenceColumn")
+    receipt = live_values.attribute(r, "conditional_decision_receipt")
+    if not package_instance(receipt, ConditionalDecisionReceipt):
+        raise ValueError("a concrete evidence record without its ConditionalDecisionReceipt")
+    return concrete_evidence_payload(record, receipt=receipt)
+
+
 def _unknown_recovery_backlog(r: Any, _o: OutputOptions) -> Any:
     from scripts.function_tracer_pcode.checker.unknown_reason import recovery_backlog_source
 
@@ -744,6 +766,10 @@ RESULT_FIELDS: Tuple[OutputField, ...] = (
     OutputField("obligation_scope", _B, _function("obligation_scope"), _INV),
     OutputField(
         "conditional_obligation_scope", _B, _function("conditional_obligation_scope"), _INV,
+    ),
+    # Issue #336: the concrete evidence record a concrete conditional proof rests on
+    OutputField(
+        "conditional_concrete_evidence", _B, _function("conditional_concrete_evidence"), _INV,
     ),
     OutputField("c_active_base", _B, _attribute("canonical_c_active_base"), _INV),
     OutputField("q_open_base", _B, _attribute("canonical_q_open_base"), _INV),

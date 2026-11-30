@@ -569,8 +569,8 @@ def test_a_confirmation_carries_the_pairs_m1_record_bound_in_its_digest():
     assert kept.decisive and kept.input_monitor["m1_closed"] is False
     assert kept.input_monitor["open"] == [["INPUT_DEPENDENT_OBJECT_ACCESS"], []]
     record = json.loads(json.dumps(kept.to_json()))
-    assert verify_concrete_record(record) and record["artifact_payload"]["input_monitor"] == kept.input_monitor
-    replay = record["artifact_payload"]["replays"][0]
+    assert verify_concrete_record(record) and record["evidence"]["core"]["input_monitor"] == kept.input_monitor
+    replay = record["attempts"]["replays"][0]
     assert replay["results"][0]["ub_monitor"]["states"]["INPUT_DEPENDENT_OBJECT_ACCESS"] == "UNVERIFIABLE_KEPT"
 
 

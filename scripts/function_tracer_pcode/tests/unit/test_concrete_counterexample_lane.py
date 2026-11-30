@@ -106,8 +106,10 @@ class Fixed:
         self.requests = []
 
     def execute(self, request):
+        # Issue #336: a confirmed request is re-run once; the last result answers
+        # every later run (a deterministic executor)
         self.requests.append(request)
-        return self.results.pop(0)
+        return self.results.pop(0) if len(self.results) > 1 else self.results[0]
 
 
 FACTS = {"sha256": "ab" * 32, "language_id": "AARCH64:LE:64:v8A", "compiler_spec_id": "default",
@@ -178,6 +180,7 @@ def test_a_witness_whose_runs_differ_is_a_decisive_conditional_proof():
         (AssumptionKind.CONCRETE_PCODE_SEMANTICS, "executor"),
         (AssumptionKind.CONCRETE_RETURN_OBSERVATION, "function1"),
         (AssumptionKind.CONCRETE_RETURN_OBSERVATION, "function2"),
+        (AssumptionKind.INPUT_SOURCE_VALIDITY, "pair"),   # Issue #336: below V2 always
     ]
     convention = [p for p in artifact.assumption_set
                   if p.subject == "function2" and p.kind is AssumptionKind.CONCRETE_CALLING_CONVENTION][0]
@@ -190,10 +193,14 @@ def test_a_witness_whose_runs_differ_is_a_decisive_conditional_proof():
     assert convention.payload_value("argument_registers") == ("x0",)
     record = json.loads(json.dumps(artifact.to_json()))
     assert verify_concrete_record(record)
-    replay = record["artifact_payload"]["replays"][0]
+    replay = record["attempts"]["replays"][0]
     assert replay["status"] == "CONFIRMED" and replay["observed_values"] == [13, 14]
     assert replay["values"] == [3]
-    record["artifact_payload"]["replays"][0]["observed_values"] = [13, 13]
+    # Issue #336: the replays tried are diagnostics (not bound); the evidence's difference is bound
+    record["attempts"]["replays"][0]["observed_values"] = [13, 13]
+    assert verify_concrete_record(record)
+    assert record["evidence"]["core"]["difference"]["observed_values"] == [13, 14]
+    record["evidence"]["core"]["difference"]["observed_values"] = [13, 13]
     assert not verify_concrete_record(record)
 
 
@@ -271,7 +278,14 @@ def test_a_confirmed_replay_discharges_only_the_sat_safety_causes_and_gives_cond
     assert diagnostics["conditional_lane"] == "issued" and diagnostics["conditional_outcome"] == "NOT_EQ"
     assert diagnostics["concrete_proof_kind"] == CONDITIONAL_CONCRETE_COUNTEREXAMPLE
     assert diagnostics["discharged_cause_count"] == 2
-    assert verify_concrete_record(diagnostics["concrete_replay"])
+    # Issue #336: the issued record is in the result's column; the diagnostics name it
+    column = result.conditional_concrete_evidence.payload()
+    assert diagnostics["concrete_replay"]["evidence"] == {
+        "column": "conditional_concrete_evidence", "record_digest": column["record_digest"],
+    }
+    assert verify_concrete_record(diagnostics["concrete_replay"], evidence=column)
+    assert not verify_concrete_record(diagnostics["concrete_replay"])
+    assert diagnostics["concrete_replay"]["issuance"]["issuable"] is True
     # the unconditional decision is untouched
     assert result.final_outcome == "UNKNOWN" and result.decision_receipt.outcome is Outcome.UNKNOWN
     assert result.conditional_outcome == "NOT_EQ"
@@ -280,6 +294,7 @@ def test_a_confirmed_replay_discharges_only_the_sat_safety_causes_and_gives_cond
     assert {p.kind for p in receipt.assumption_set} == {
         AssumptionKind.CONCRETE_CALLING_CONVENTION, AssumptionKind.CONCRETE_PCODE_SEMANTICS,
         AssumptionKind.CONCRETE_RETURN_OBSERVATION,   # Issue #327: the assumed observation elements
+        AssumptionKind.INPUT_SOURCE_VALIDITY,         # Issue #336: the input's validity below V2
     }
 
 
@@ -308,7 +323,7 @@ def test_an_unconfirmed_replay_issues_no_column_and_keeps_its_record():
     assert result.conditional_decision_receipt is None and result.conditional_outcome is None
     record = diagnostics["concrete_replay"]
     assert record["artifact_payload"]["non_decisive_reasons"] == [CONCRETE_NOT_CONFIRMED]
-    assert record["artifact_payload"]["replays"][0]["reason"] == "NO_DIFFERENCE_OBSERVED"
+    assert record["attempts"]["replays"][0]["reason"] == "NO_DIFFERENCE_OBSERVED"
 
 
 @pytest.mark.wall_clock   # the lane reads the analysis deadline (Issue #239)
@@ -336,7 +351,7 @@ def test_an_external_call_eq_and_a_concrete_difference_contradict():
     eq_artifact = _artifact_for(analyses)
     assert eq_artifact.proof_kind == "CONDITIONAL_EQ_CLOSURE"
     projection, result = _sat_pair(SAT_REASON)
-    concrete = _proof(Fixed(_clean(13)), Fixed(_clean(14)))
+    concrete = _proof(Fixed(_clean(13)), Fixed(_clean(14)), result_occurrence_id=projection.result_occurrence_id)
     receipt = issue_conditional_decision(
         unconditional_decision=result.decision_receipt, projection=projection,
         artifact=eq_artifact, result=result, concrete_artifact=concrete,

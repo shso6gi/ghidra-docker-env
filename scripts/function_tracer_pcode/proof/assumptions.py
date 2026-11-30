@@ -54,6 +54,34 @@ class AssumptionKind(str, Enum):
     # computes for the executed instructions.  Payload: ``executor``,
     # ``ghidra``, ``languages``, ``compiler_specs``; subject ``executor``.
     CONCRETE_PCODE_SEMANTICS = "CONCRETE_PCODE_SEMANTICS"
+    # Issue #336 (E3): the input of a concrete difference is a valid input of
+    # both *sources* (no source-level UB), which no binary-only means shows
+    # below level V2 (plan v2.2 §4, D14).  Payload: ``level`` (``V0`` / ``V1``),
+    # ``basis`` (``M1`` / ``none``), ``condition_a`` / ``condition_b`` (V1 by
+    # the trace rule / by ``m1_closed`` alone), ``open_rows`` (per class, the
+    # monitor rows not closed on either run), ``trace_rows``, ``table``,
+    # ``version``; subject ``pair``.  Issued on every concrete difference below V2.
+    INPUT_SOURCE_VALIDITY = "INPUT_SOURCE_VALIDITY"
+
+
+#: The payload keys of each concrete premise kind (Issue #336, issuance
+#: condition 4): a concrete conditional proof names only registered kinds, each
+#: with exactly these keys, so no premise is free text.  A kind's keys change
+#: with the PR that changes its producer.
+CONCRETE_PREMISE_PAYLOAD_KEYS = {
+    AssumptionKind.CONCRETE_CALLING_CONVENTION: frozenset({
+        "abi_id", "entry_address", "program_sha256", "argument_registers",
+    }),
+    AssumptionKind.CONCRETE_RETURN_OBSERVATION: frozenset({
+        "register", "value_class", "elements", "verified_bits", "compared_bits", "evidence_digest",
+    }),
+    AssumptionKind.CONCRETE_PCODE_SEMANTICS: frozenset({
+        "executor", "ghidra", "languages", "compiler_specs",
+    }),
+    AssumptionKind.INPUT_SOURCE_VALIDITY: frozenset({
+        "level", "basis", "condition_a", "condition_b", "open_rows", "trace_rows", "table", "version",
+    }),
+}
 
 
 # Payload leaves are exact primitives.  Subclasses (JPype ``JInt`` /

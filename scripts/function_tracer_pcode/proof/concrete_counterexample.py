@@ -33,22 +33,34 @@ suffix of its side (``proof.formula.params``) and is found in a witness by that
 name, its storage by the analysis' parameter record.  Nothing else of the
 formula is read.
 
-Input validity (Issue #331, F0).  Every run is checked by the input-validity
-rules (``concrete.ub_monitor``); a run they refuse is no evidence, like any
-other hazard.  A confirmed difference carries the pair's M1 record
-(``input_monitor``: whether every ``U_RUN`` row of the table is closed on both
-runs, which rows are open) for the later stages that assign the validity level;
-this module assigns none.  The rules that *allowed* something on the confirmed
-runs read program and ABI facts; those facts (``MonitorPermitFacts``) enter
-the evidence's ``relies_on``.  Refusals add nothing to it.
+Input validity (Issue #331, F0; Issue #336, E3).  Every run is checked by the
+input-validity rules (``concrete.ub_monitor``); a run they refuse is no
+evidence, like any other hazard.  A confirmed difference carries the pair's M1
+record (``input_monitor``) and its input-validity level (``V0`` / ``V1``,
+``concrete.input_validity``: never ``V2``), with the residual premise
+``INPUT_SOURCE_VALIDITY`` below V2.  The rules that *allowed* something on the
+confirmed runs read program and ABI facts; those facts (``MonitorPermitFacts``)
+enter the evidence's ``relies_on``.  Refusals add nothing to it.
+
+The evidence record (Issue #336).  A confirmed difference is re-run once (the
+whole result of both runs must be the same) and recorded as a
+``proof.concrete_evidence.ConcreteDisequivalenceEvidence``: deterministic
+content bound by its digests, the pair occurrence it was produced for, and
+nothing that varies from run to run.  The replays tried before the
+confirmation and the timings are diagnostics of the artifact, never bound.
+Whether the record may back a conditional verdict is the authority's decision
+(``authority.domains.concrete_evidence.check_concrete_issuance``).
 
 Facts, not analyses (Issue #325).  This module never receives an analysis
 object.  What it reads of each side's analysis -- the parameter records, the
 return storage descriptor and whether the return is a pointer -- arrives as
 typed fact handles (``ConcreteSideFacts``, ``core.fact_reliance.FactHandle``)
 built by one adapter (``checker.concrete_replay.concrete_side_facts``), so the
-facts the evidence relies on are exactly the handles' closure
-(`subject_reliance`).
+facts the evidence relies on are exactly the closure of the handles its
+acceptance rests on (`subject_reliance`): the execution basis of each side
+(Issue #336), the input surface and observed location, and the evidence that
+decided an element or allowed a run.  Facts read only to annotate are recorded
+apart (`subject_annotations`) and never relied on.
 """
 
 from __future__ import annotations
@@ -68,6 +80,15 @@ from scripts.function_tracer_pcode.concrete.observation_claim import (
     classify_side,
     relied_methods,
 )
+from scripts.function_tracer_pcode.concrete.input_validity import (
+    INPUT_VALIDITY_VERSION,
+    InputValidity,
+    ValidityLevel,
+    assess_input_validity,
+    input_source_validity_payload,
+)
+from scripts.function_tracer_pcode.concrete.observation_claim import OBSERVATION_CLAIM_VERSION
+from scripts.function_tracer_pcode.concrete.recording import request_to_json, result_to_json
 from scripts.function_tracer_pcode.concrete.replay import (
     PlanRefusal,
     ReplayPlan,
@@ -78,7 +99,11 @@ from scripts.function_tracer_pcode.concrete.replay import (
     replay_witnesses,
 )
 from scripts.function_tracer_pcode.concrete.storage import StorageLocation
-from scripts.function_tracer_pcode.concrete.ub_monitor import pair_monitor_json, permit_fact_kinds
+from scripts.function_tracer_pcode.concrete.ub_monitor import (
+    UB_MONITOR_TABLE_VERSION,
+    pair_monitor_json,
+    permit_fact_kinds,
+)
 from scripts.function_tracer_pcode.concrete.witness import FormulaInput
 from scripts.function_tracer_pcode.core.fact_reliance import (
     FactHandle,
@@ -86,6 +111,11 @@ from scripts.function_tracer_pcode.core.fact_reliance import (
     ReliesOn,
 )
 from scripts.function_tracer_pcode.core.parameter_domain import parameter_descriptor_bits
+from scripts.function_tracer_pcode.proof.concrete_evidence import (
+    CONCRETE_EVIDENCE_SCHEMA,
+    ConcreteDisequivalenceEvidence,
+    verify_evidence_record,
+)
 from scripts.function_tracer_pcode.smt.interface import SolverStatus
 from scripts.function_tracer_pcode.proof.assumptions import (
     AssumptionKind,
@@ -93,7 +123,7 @@ from scripts.function_tracer_pcode.proof.assumptions import (
     normalize_assumption_premises,
 )
 
-CONCRETE_PROOF_ADAPTER_VERSION = "concrete-counterexample-proof-v3"
+CONCRETE_PROOF_ADAPTER_VERSION = "concrete-counterexample-proof-v4"
 
 #: authority 側 ``ConditionalDecisiveProofKind`` と同じ名前（import はしない）。
 CONDITIONAL_CONCRETE_COUNTEREXAMPLE = "CONDITIONAL_CONCRETE_COUNTEREXAMPLE"
@@ -113,6 +143,10 @@ CONCRETE_NO_DEADLINE = "concrete_replay_no_analysis_deadline"
 #: Issue #327: binary evidence positively contradicts the compared return observation
 #: (an element in CONFLICT): the difference is not a difference of the return values
 CONCRETE_OBSERVATION_CONFLICT = "concrete_replay_observation_conflict"
+#: Issue #336: re-running the confirmed request gave another result (the record is no evidence)
+CONCRETE_NONDETERMINISTIC = "concrete_replay_nondeterministic"
+#: Issue #336: the budget ran out before the confirmed request could be re-run
+CONCRETE_DETERMINISM_UNCHECKED = "concrete_replay_determinism_unchecked"
 
 #: Distinct witnesses replayed per pair at most.
 MAX_WITNESSES = 16
@@ -294,6 +328,38 @@ class MonitorPermitFacts:
         return self._relied
 
 
+class ExecutionBasisFacts:
+    """The facts every concrete run of one side rests on (Issue #336), as handles.
+
+    * ``PROGRAM_IMAGE`` -- the bytes the run executed and read;
+    * ``PROGRAM_CODE_MODEL`` -- the function entry the run started at (Ghidra's
+      function boundaries);
+    * ``ABI_MODEL`` -- the entry state (argument registers, stack pointer,
+      return address) and the register the result is read from.
+
+    A confirmed difference relies on all three of both sides: they are not
+    read to annotate, the difference does not exist without them.  (Before
+    #336 they were missing from ``relies_on`` -- an indirect dependence that
+    leaked unless a rule's permit fact happened to name the same kind.)
+    """
+
+    KINDS = (FactKind.PROGRAM_IMAGE, FactKind.PROGRAM_CODE_MODEL, FactKind.ABI_MODEL)
+
+    def __init__(self, handles: Mapping[FactKind, FactHandle]):
+        if set(handles) != set(self.KINDS):
+            raise ValueError("execution basis facts carry exactly the image, code model and ABI model handles")
+        for kind, handle in handles.items():
+            if type(handle) is not FactHandle or handle.ref.kind is not kind:
+                raise TypeError(f"execution basis facts carry a {kind.value} FactHandle under {kind.value}")
+        self._handles = dict(handles)
+
+    def handle(self, kind: FactKind) -> FactHandle:
+        return self._handles[kind]
+
+    def handles(self) -> Tuple[FactHandle, ...]:
+        return tuple(self._handles[kind] for kind in self.KINDS)
+
+
 def formula_inputs(
     parameters: FactHandle,
     suffix: str,
@@ -366,15 +432,34 @@ def return_storage(
 
 
 def subject_reliance(subjects: Optional[Sequence[Any]]) -> ReliesOn:
-    """The facts a concrete artifact of ``subjects`` relied on (the handles' closure).
+    """The facts a confirmed difference of ``subjects`` relies on (Issue #325, #336).
 
-    A side that was refused (or no subjects at all) supplies no handle, so the
-    reliance is every fact.
+    Only the facts the evidence's acceptance rests on (its *basis*), each with
+    its upstream closure:
+
+    * the execution basis of each side (``ExecutionBasisFacts``);
+    * the input surface and the observed location (``ConcreteSideFacts``);
+    * the observation evidence that decided an element (Issue #327:
+      ``LazyObservationFacts.relied_handles``);
+    * the facts of the rules that allowed the confirmed runs (Issue #331:
+      ``MonitorPermitFacts.relied_handles``).
+
+    Facts read only to annotate (an assumed element's evidence level, caller
+    demand that decided nothing, the monitor record) are not relied on
+    (``subject_annotations``).  A side that was refused, that supplies no
+    execution basis, or no subjects at all: every fact (fail closed).
     """
     handles: List[FactHandle] = []
+    missing: List[str] = []
     for subject in subjects or ():
         if not isinstance(subject, ConcreteSubject):
             return ReliesOn.unknown_provenance(reason="a concrete side supplied no fact handles")
+        if subject.execution_facts is None:
+            # the run rests on facts this side did not name: every fact (fail closed),
+            # keeping what is known of the rest
+            missing.append("proof.concrete_counterexample.subject_reliance:a concrete side supplied no execution basis facts")
+        else:
+            handles.extend(subject.execution_facts.handles())
         handles.extend(subject.side_facts.handles())
         # Issue #327: the observation evidence an element's state was decided with
         if subject.observation_facts is not None:
@@ -382,7 +467,24 @@ def subject_reliance(subjects: Optional[Sequence[Any]]) -> ReliesOn:
         # Issue #331: the facts of the rules that allowed the confirmed runs
         if subject.permit_facts is not None:
             handles.extend(subject.permit_facts.relied_handles())
-    return ReliesOn.closure_of(handles)
+    return ReliesOn.closure_of(handles, unrecorded=missing)
+
+
+def subject_annotations(subjects: Optional[Sequence[Any]]) -> List[List[str]]:
+    """The facts a confirmed difference read without relying on them (Issue #336):
+    the consulted observation evidence that decided no element.  Recorded so an
+    over-dependence (an annotation entering ``relies_on``) can be audited."""
+    out = set()
+    for subject in subjects or ():
+        lazy = getattr(subject, "observation_facts", None)
+        facts = lazy.get() if isinstance(lazy, LazyObservationFacts) and lazy._asked else None
+        if facts is None:
+            continue
+        relied = {id(handle) for handle in lazy.relied_handles()}
+        for handle in facts.handles():
+            if id(handle) not in relied:
+                out.add(tuple(handle.ref.to_json()))
+    return [list(ref) for ref in sorted(out)]
 
 
 # ---------------------------------------------------------------- premises
@@ -391,11 +493,13 @@ def concrete_premises(
     plan: ReplayPlan,
     programs: Sequence[Mapping[str, Any]],
     observation: Optional[ObservationClassification] = None,
+    validity: Optional[InputValidity] = None,
 ) -> Tuple[AssumptionPremise, ...]:
     """The premises of a concrete difference: the calling convention of each
-    side, the processor semantics and (Issue #327) every return-observation
-    element no accepted evidence verified.  Without ``observation`` (no
-    classification was made) every observation element is assumed."""
+    side, the processor semantics, (Issue #327) every return-observation
+    element no accepted evidence verified and (Issue #336) the input's validity
+    for the sources whenever it is below V2.  Without ``observation`` every
+    observation element is assumed; without ``validity`` the level is V0."""
     premises = []
     for side, (item, location, facts) in enumerate(zip(plan.sides, plan.observation.locations, programs)):
         premises.append(AssumptionPremise(
@@ -439,7 +543,22 @@ def concrete_premises(
             "compiler_specs": [str(facts.get("compiler_spec_id", "")) for facts in programs],
         },
     ))
+    if validity is None or validity.level is not ValidityLevel.V2:
+        payload = (
+            input_source_validity_payload(validity) if validity is not None else {
+                "level": ValidityLevel.V0.value, "basis": "none", "condition_a": False, "condition_b": False,
+                "open_rows": {}, "trace_rows": [], "table": UB_MONITOR_TABLE_VERSION,
+                "version": INPUT_VALIDITY_VERSION,
+            }
+        )
+        premises.append(AssumptionPremise(
+            kind=AssumptionKind.INPUT_SOURCE_VALIDITY, subject="pair", payload=payload,
+        ))
     return normalize_assumption_premises(premises)
+
+
+def _premise_json(premise: AssumptionPremise) -> Mapping[str, Any]:
+    return {"kind": premise.kind.value, "subject": premise.subject, "payload": _plain({k: v for k, v in premise.payload})}
 
 
 # ---------------------------------------------------------------- artifact
@@ -451,38 +570,40 @@ _CONCRETE_ARTIFACT_FACTORY_TOKEN = object()
 class ConcreteCounterexampleArtifact:
     """The concrete replay of one pair's witnesses (a proof artifact, not authority).
 
-    Every field the authority layer reads is bound into ``artifact_digest``;
-    ``validate`` rebuilds it.  ``replays`` are the records of the witnesses
-    replayed (``concrete.replay.WitnessReplay.to_json``), ``confirmed`` the
-    index of the one that established a difference.  ``proof_kind`` is
-    ``None`` unless one did.
+    ``artifact_digest`` binds what the authority layer reads: the proof kind,
+    the premises, the plan, the programs, the refusal reasons and, when a
+    difference was confirmed, the evidence record's ``record_digest``
+    (``proof.concrete_evidence``: its core is deterministic).  The replays tried
+    (``replays``, ``confirmed``), the timings and the classification of a
+    refused difference are **diagnostics**: they may vary from run to run
+    (a witness may end by a time limit) and are never bound (Issue #336).
     """
 
     proof_kind: Optional[str]
     assumption_set: Tuple[AssumptionPremise, ...]
     plan: str
     witness_count: int
-    replays: Tuple[Mapping[str, Any], ...]
-    confirmed: Optional[int]
     programs: Tuple[Mapping[str, Any], ...]
     non_decisive_reasons: Tuple[str, ...]
+    evidence: Optional[ConcreteDisequivalenceEvidence]
     artifact_digest: str
+    # -- diagnostics (not bound)
+    replays: Tuple[Mapping[str, Any], ...] = ()
+    confirmed: Optional[int] = None
     diagnostics: Mapping[str, Any] = field(default_factory=dict, compare=False, repr=False)
-    #: Issue #327: the classification of the confirmed difference's return observation
-    #: (``ObservationClassification.to_json``), ``None`` when no difference was classified
+    #: the classification of a confirmed difference's return observation (also in the
+    #: evidence core when there is a record; here too for a refused, conflicting one)
     observation: Optional[Mapping[str, Any]] = None
-    #: Issue #331: the confirmed replay's M1 record (``ub_monitor.pair_monitor_json``),
-    #: ``None`` when no difference was confirmed
+    #: the confirmed replay's M1 record (also in the evidence core)
     input_monitor: Optional[Mapping[str, Any]] = None
 
     def __init__(self, *, _factory_token: object = None, diagnostics: Optional[Mapping[str, Any]] = None,
                  **fields: Any) -> None:
         if _factory_token is not _CONCRETE_ARTIFACT_FACTORY_TOKEN:
             raise ValueError("concrete proof artifacts are issued only by run_concrete_counterexample_proof")
-        for name in ("proof_kind", "plan", "witness_count", "confirmed", "artifact_digest"):
-            object.__setattr__(self, name, fields[name])
-        object.__setattr__(self, "observation", fields.get("observation"))
-        object.__setattr__(self, "input_monitor", fields.get("input_monitor"))
+        for name in ("proof_kind", "plan", "witness_count", "confirmed", "artifact_digest", "evidence",
+                     "observation", "input_monitor"):
+            object.__setattr__(self, name, fields.get(name))
         object.__setattr__(self, "assumption_set", tuple(fields["assumption_set"]))
         object.__setattr__(self, "replays", tuple(fields["replays"]))
         object.__setattr__(self, "programs", tuple(fields["programs"]))
@@ -492,6 +613,13 @@ class ConcreteCounterexampleArtifact:
     @property
     def decisive(self) -> bool:
         return self.proof_kind is not None
+
+    @property
+    def reliance(self) -> ReliesOn:
+        """What the artifact's evidence relies on (every fact without a record)."""
+        if self.evidence is None:
+            return ReliesOn.unknown_provenance(reason="no concrete evidence record")
+        return self.evidence.reliance
 
     def confirmed_replay(self) -> Optional[Mapping[str, Any]]:
         return None if self.confirmed is None else self.replays[self.confirmed]
@@ -503,12 +631,9 @@ class ConcreteCounterexampleArtifact:
             "assumption_set": [premise.premise_key() for premise in self.assumption_set],
             "plan": self.plan,
             "witness_count": self.witness_count,
-            "replays": list(self.replays),
-            "confirmed": self.confirmed,
             "programs": list(self.programs),
             "non_decisive_reasons": list(self.non_decisive_reasons),
-            "observation": self.observation,
-            "input_monitor": self.input_monitor,
+            "evidence_record_digest": None if self.evidence is None else self.evidence.record_digest,
         }
 
     def validate(self) -> None:
@@ -517,19 +642,30 @@ class ConcreteCounterexampleArtifact:
         for premise in self.assumption_set:
             if type(premise) is not AssumptionPremise:
                 raise TypeError("concrete proof artifacts carry AssumptionPremise only")
+        if self.evidence is not None:
+            if type(self.evidence) is not ConcreteDisequivalenceEvidence:
+                raise TypeError("a concrete proof artifact carries a ConcreteDisequivalenceEvidence")
+            self.evidence.validate()
         if _digest(self.artifact_payload()) != self.artifact_digest:
             raise ValueError("concrete proof artifact digest mismatch")
         if self.decisive:
             if not self.assumption_set or self.non_decisive_reasons:
                 raise ValueError("a decisive concrete proof carries its premises and no refusal")
+            if self.evidence is None:
+                raise ValueError("a decisive concrete proof carries its evidence record")
+            core = self.evidence.core
+            if core["premises"] != [_premise_json(p) for p in self.assumption_set]:
+                raise ValueError("a decisive concrete proof's premises are its record's premises")
+            if not isinstance(core.get("observation"), Mapping) or core["observation"].get("conflict") is not False:
+                raise ValueError("a decisive concrete proof carries a conflict-free observation classification")
+            if not isinstance(core.get("input_monitor"), Mapping) or not isinstance(core["input_monitor"].get("m1_closed"), bool):
+                raise ValueError("a decisive concrete proof carries its M1 record")
+            if (core.get("determinism") or {}).get("matched") is not True:
+                raise ValueError("a decisive concrete proof's confirmed runs re-ran to the same results")
             if self.confirmed is None or not 0 <= self.confirmed < len(self.replays):
                 raise ValueError("a decisive concrete proof names its confirmed replay")
             if self.replays[self.confirmed].get("status") != WitnessStatus.CONFIRMED.value:
                 raise ValueError("the confirmed replay of a concrete proof is not a confirmation")
-            if not isinstance(self.observation, Mapping) or self.observation.get("conflict") is not False:
-                raise ValueError("a decisive concrete proof carries a conflict-free observation classification")
-            if not isinstance(self.input_monitor, Mapping) or not isinstance(self.input_monitor.get("m1_closed"), bool):
-                raise ValueError("a decisive concrete proof carries its M1 record")
         elif self.confirmed is not None:
             raise ValueError("a non-decisive concrete proof names no confirmed replay")
 
@@ -541,16 +677,27 @@ class ConcreteCounterexampleArtifact:
         return True
 
     def to_json(self) -> Mapping[str, Any]:
-        """The record written to the result: the exact digest preimage and its
-        digest (``verify_concrete_record`` recomputes it; the conditional receipt
-        binds the digest), plus the premises in readable form."""
+        """The record written to the result.
+
+        ``artifact_payload`` and its digest are bound (the conditional receipt
+        binds the digest); ``evidence`` is the evidence record (its own digests,
+        named by the payload); ``attempts`` are the replays tried (diagnostics,
+        not bound); ``premises`` repeat the bound premises in readable form.
+        """
         return {
             "artifact_payload": json.loads(json.dumps(self.artifact_payload(), default=repr)),
             "artifact_digest": self.artifact_digest,
+            "evidence": None if self.evidence is None else self.evidence.to_json(),
             "premises": [
                 {"kind": p.kind.value, "subject": p.subject, "payload": {k: v for k, v in p.payload}}
                 for p in self.assumption_set
             ],
+            "attempts": {
+                "replays": json.loads(json.dumps(list(self.replays), default=repr)),
+                "confirmed": self.confirmed,
+                "observation": self.observation if self.evidence is None else None,
+                "input_monitor": self.input_monitor if self.evidence is None else None,
+            },
         }
 
     @classmethod
@@ -563,6 +710,7 @@ class ConcreteCounterexampleArtifact:
         fields.setdefault("confirmed", None)
         fields.setdefault("programs", ())
         fields.setdefault("non_decisive_reasons", ())
+        fields.setdefault("evidence", None)
         fields.setdefault("observation", None)
         fields.setdefault("input_monitor", None)
         draft = cls(_factory_token=_CONCRETE_ARTIFACT_FACTORY_TOKEN, artifact_digest="", **fields)
@@ -576,10 +724,27 @@ class ConcreteCounterexampleArtifact:
         return artifact
 
 
-def verify_concrete_record(record: Mapping[str, Any]) -> bool:
-    """A written record's digest is the digest of its payload (no authority needed)."""
+def verify_concrete_record(record: Mapping[str, Any], evidence: Optional[Mapping[str, Any]] = None) -> bool:
+    """A written record's digests are those of its payload and evidence (no authority needed).
+
+    An issued record names its evidence by reference (``{"column", "record_digest"}``:
+    the evidence is in the result's column); pass that column's record as
+    ``evidence`` to verify it.
+    """
     payload = record.get("artifact_payload")
-    return isinstance(payload, Mapping) and _digest(payload) == record.get("artifact_digest")
+    if not isinstance(payload, Mapping) or _digest(payload) != record.get("artifact_digest"):
+        return False
+    named = payload.get("evidence_record_digest")
+    written = record.get("evidence")
+    if named is None:
+        return written is None and evidence is None
+    if isinstance(written, Mapping) and "column" in written:
+        if written.get("record_digest") != named:
+            return False
+        written = evidence
+    elif evidence is not None and evidence != written:
+        return False
+    return isinstance(written, Mapping) and verify_evidence_record(written) and written.get("record_digest") == named
 
 
 # ----------------------------------------------------------------- running
@@ -606,6 +771,9 @@ class ConcreteSubject:
     observation_facts: Optional[LazyObservationFacts] = None
     #: the facts the input-validity rules read when they allowed a run (Issue #331)
     permit_facts: Optional[MonitorPermitFacts] = None
+    #: the facts every run of this side rests on (Issue #336); without them the
+    #: evidence relies on every fact
+    execution_facts: Optional[ExecutionBasisFacts] = None
 
     def __post_init__(self) -> None:
         if type(self.side_facts) is not ConcreteSideFacts:
@@ -614,6 +782,30 @@ class ConcreteSubject:
             raise TypeError("a concrete subject's observation evidence is a LazyObservationFacts")
         if self.permit_facts is not None and type(self.permit_facts) is not MonitorPermitFacts:
             raise TypeError("a concrete subject's permit facts are a MonitorPermitFacts")
+        if self.execution_facts is not None and type(self.execution_facts) is not ExecutionBasisFacts:
+            raise TypeError("a concrete subject's execution basis is an ExecutionBasisFacts")
+
+
+def _request_core(request: Any) -> Mapping[str, Any]:
+    """A request as evidence: everything but the time limit the run was handed
+    (it depends on the budget left; a run it stopped is never a confirmation)."""
+    record = dict(request_to_json(request))
+    record.pop("time_limit_seconds", None)
+    return record
+
+
+def _side_core(subject: "ConcreteSubject") -> Mapping[str, Any]:
+    facts = subject.facts
+    return {
+        "program_sha256": str(facts.get("sha256", "")),
+        "language_id": str(facts.get("language_id", "")),
+        "compiler_spec_id": str(facts.get("compiler_spec_id", "")),
+        "abi_id": getattr(getattr(subject.abi, "abi_id", None), "value", None),
+        "entry_address": int(subject.entry_address),
+        # the executor opened only after the ABI model matched the program's
+        # compiler specification (``ghidra.concrete_executor.open_executor``)
+        "abi_conformance": "checked",
+    }
 
 
 def run_concrete_counterexample_proof(
@@ -623,12 +815,15 @@ def run_concrete_counterexample_proof(
     budget_seconds: float,
     step_limit: int,
     clock: Callable[[], float] = time.monotonic,
+    result_occurrence_id: Optional[str] = None,
 ) -> ConcreteCounterexampleArtifact:
     """Replay ``witnesses`` on both sides within ``budget_seconds`` (no witness
     starts after it, and every run's time limit is what is left of it).
 
     ``subjects`` holds, per side, a ``ConcreteSubject`` or the reason the side
-    was refused (a string, recorded in the artifact's ``plan``)."""
+    was refused (a string, recorded in the artifact's ``plan``).  A confirmed
+    difference is re-run once (Issue #336) and recorded as a
+    ``ConcreteDisequivalenceEvidence`` bound to ``result_occurrence_id``."""
     witnesses = tuple(witnesses)[:MAX_WITNESSES]
     if not witnesses:
         return ConcreteCounterexampleArtifact._create(non_decisive_reasons=(CONCRETE_NO_WITNESS,))
@@ -671,47 +866,112 @@ def run_concrete_counterexample_proof(
             return False
         return True
 
+    def time_left() -> float:
+        return budget_seconds - (clock() - started)
+
     replays: Tuple[WitnessReplay, ...] = replay_witnesses(
         plan, witnesses, (subjects[0].executor, subjects[1].executor),
         may_continue=may_continue, clock=clock,
         # every run gets what is left: the replay never outlasts its budget
-        time_left=lambda: budget_seconds - (clock() - started),
+        time_left=time_left,
     )
     records = tuple(replay.to_json() for replay in replays)
     confirmed = next(
         (index for index, replay in enumerate(replays) if replay.status is WitnessStatus.CONFIRMED), None
     )
-    diagnostics = {"seconds": round(clock() - started, 4), "replayed": len(replays)}
+    diagnostics: dict = {"seconds": round(clock() - started, 4), "replayed": len(replays),
+                         "budget_seconds": round(float(budget_seconds), 4)}
+    common = dict(plan="OK", witness_count=len(witnesses), replays=records, programs=programs)
     if confirmed is None:
         reasons = [CONCRETE_NOT_CONFIRMED]
         if spent["exhausted"]:
             reasons.append(CONCRETE_BUDGET_EXHAUSTED)
         return ConcreteCounterexampleArtifact._create(
-            plan="OK", witness_count=len(witnesses), replays=records, programs=programs,
-            non_decisive_reasons=tuple(reasons), diagnostics=diagnostics,
+            non_decisive_reasons=tuple(reasons), diagnostics=diagnostics, **common,
         )
-    observation, evidence = classify_observation(plan, subjects, replays[confirmed])
+    replay = replays[confirmed]
+    observation, evidence = classify_observation(plan, subjects, replay)
     record = observation.to_json()
     diagnostics["observation_evidence"] = evidence
-    confirmed_results = replays[confirmed].results
-    # Issue #331: the pair's M1 record (recorded; the validity level is assigned later)
+    confirmed_results = replay.results
+    # Issue #331: the pair's M1 record
     input_monitor = pair_monitor_json(confirmed_results[0], confirmed_results[1])
     if observation.conflict:
         # Issue #327: evidence contradicts the compared observation; refuse the difference
         # (the replay records stay; a conflict is about the pair, so no later witness is tried)
         return ConcreteCounterexampleArtifact._create(
-            plan="OK", witness_count=len(witnesses), replays=records, programs=programs,
             non_decisive_reasons=(CONCRETE_OBSERVATION_CONFLICT,), diagnostics=diagnostics,
-            observation=record, input_monitor=input_monitor,
+            observation=record, input_monitor=input_monitor, **common,
         )
+    # Issue #336: re-run the confirmed request; the whole result must be the same
+    left = time_left()
+    if left <= 0:
+        diagnostics["seconds"] = round(clock() - started, 4)
+        return ConcreteCounterexampleArtifact._create(
+            non_decisive_reasons=(CONCRETE_DETERMINISM_UNCHECKED, CONCRETE_BUDGET_EXHAUSTED),
+            diagnostics=diagnostics, observation=record, input_monitor=input_monitor, **common,
+        )
+    rerun_started = clock()
+    rerun = tuple(
+        subject.executor.execute(replace(request, time_limit_seconds=max(0.0, float(time_left()))))
+        for subject, request in zip(subjects, replay.requests)
+    )
+    diagnostics["rerun_seconds"] = round(clock() - rerun_started, 4)
+    first = [result_to_json(result) for result in confirmed_results]
+    again = [result_to_json(result) for result in rerun]
+    matched = first == again
     for subject, result in zip(subjects, confirmed_results):
         if subject.permit_facts is not None:
             subject.permit_facts.rely_on(permit_fact_kinds(result))
+    validity = assess_input_validity(confirmed_results[0], confirmed_results[1])
+    premises = concrete_premises(plan, programs, observation, validity)
+    reliance = subject_reliance(subjects)
+    core = {
+        "schema": CONCRETE_EVIDENCE_SCHEMA,
+        "versions": {
+            "adapter": CONCRETE_PROOF_ADAPTER_VERSION,
+            "executor": str(programs[0].get("executor", "")),
+            "ghidra": str(programs[0].get("ghidra", "")),
+            "ub_monitor_table": UB_MONITOR_TABLE_VERSION,
+            "observation_claim": OBSERVATION_CLAIM_VERSION,
+            "input_validity": INPUT_VALIDITY_VERSION,
+        },
+        "sides": [_side_core(subject) for subject in subjects],
+        "difference": {
+            "input": {
+                "origin": "smt_witness",
+                "witness_digest": replay.witness_digest,
+                "values": list(replay.values),
+                "images": [[[r, v] for r, v in side] for side in replay.images],
+            },
+            "step_limit": int(plan.step_limit),
+            "requests": [_request_core(request) for request in replay.requests],
+            "results": first,
+            "observed_values": list(replay.observed_values),
+            "value_class": plan.observation.arg_class.value,
+            "compared": {"compared_bits": observation.compared_bits,
+                         "first_difference_bit": record.get("first_difference_bit")},
+        },
+        "determinism": {"rerun": True, "matched": matched, "rerun_results_digest": _digest(again)},
+        "observation": record,
+        "input_monitor": input_monitor,
+        "input_validity": validity.to_json(),
+        "premises": [_premise_json(premise) for premise in premises],
+        "reliance": {**reliance.to_json(), "digest": reliance.digest, "annotations": subject_annotations(subjects)},
+    }
+    evidence_record = ConcreteDisequivalenceEvidence.create(
+        core, reliance=reliance, result_occurrence_id=result_occurrence_id,
+    )
+    diagnostics["seconds"] = round(clock() - started, 4)
+    if not matched:
+        return ConcreteCounterexampleArtifact._create(
+            non_decisive_reasons=(CONCRETE_NONDETERMINISTIC,), diagnostics=diagnostics,
+            evidence=evidence_record, observation=record, input_monitor=input_monitor, **common,
+        )
     return ConcreteCounterexampleArtifact._create(
         proof_kind=CONDITIONAL_CONCRETE_COUNTEREXAMPLE,
-        assumption_set=concrete_premises(plan, programs, observation),
-        plan="OK", witness_count=len(witnesses), replays=records, confirmed=confirmed,
-        programs=programs, diagnostics=diagnostics, observation=record, input_monitor=input_monitor,
+        assumption_set=premises, confirmed=confirmed, diagnostics=diagnostics,
+        evidence=evidence_record, observation=record, input_monitor=input_monitor, **common,
     )
 
 

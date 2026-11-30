@@ -48,7 +48,7 @@ PREFIX = "scripts.function_tracer_pcode."
 #: the modules that build concrete evidence (the producer side of the boundary)
 EVIDENCE_MODULES = tuple(sorted(
     [f"concrete.{path.stem}" for path in (PACKAGE_ROOT / "concrete").glob("*.py")]
-    + ["proof.concrete_counterexample"]
+    + ["proof.concrete_counterexample", "proof.concrete_evidence"]   # Issue #336: the evidence record
 ))
 #: what they may import directly (module prefixes, package-relative)
 DIRECT_ALLOW = (
@@ -59,6 +59,7 @@ DIRECT_ALLOW = (
     "smt.interface",
     "proof.assumptions",
     "proof.concrete_counterexample",
+    "proof.concrete_evidence",
 )
 #: what they must not reach even transitively: the builders of the symbolic proof
 TRANSITIVE_FORBIDDEN = (

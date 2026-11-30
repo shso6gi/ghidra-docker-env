@@ -195,7 +195,7 @@ def test_the_premises_and_record_carry_the_classification_within_the_receipt_bou
                                       "H3_no_interprocedural_reliance"}
     record = json.loads(json.dumps(artifact.to_json()))
     assert verify_concrete_record(record)
-    assert record["artifact_payload"]["observation"]["difference_range"] == "ASSUMED_RANGE_ONLY"
+    assert record["evidence"]["core"]["observation"]["difference_range"] == "ASSUMED_RANGE_ONLY"
 
 
 def test_the_reliance_closure_gains_only_the_evidence_that_decided_an_element():
@@ -324,7 +324,7 @@ def test_the_evaluation_report_counts_the_classification_and_flags_unclassified_
     ))
     record = json.loads(json.dumps(artifact.to_json()))
     old = json.loads(json.dumps(record))
-    old["artifact_payload"].pop("observation")
+    old["evidence"] = None   # a confirmed record that carries no classification
     facts = {
         ("f", "a", "b"): ce.PairFacts(key=("f", "a", "b"), label=ce.LABEL_NEQ, neq_core=True, outcome="UNKNOWN",
                                       conditional="NOT_EQ", left_sha256=None, right_sha256=None, concrete=record),

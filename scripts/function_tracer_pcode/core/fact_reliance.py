@@ -282,14 +282,17 @@ class ReliesOn:
         return cls(RelianceBasis.UNKNOWN_PROVENANCE, (), (reason,), _token=_RELIES_ON_FACTORY_TOKEN)
 
     @classmethod
-    def closure_of(cls, handles: Iterable[FactHandle]) -> "ReliesOn":
+    def closure_of(cls, handles: Iterable[FactHandle], *, unrecorded: Iterable[str] = ()) -> "ReliesOn":
         """``handles`` から上流をたどった推移閉包。
 
         記録していない由来が 1 つでもあれば全事実（`UNKNOWN_PROVENANCE`）。handle が 1 つも
-        無いときも全事実（何に依存したかを示していない）。
+        無いときも全事実（何に依存したかを示していない）。``unrecorded`` は、handle として
+        渡せなかった依存の理由（Issue #336。1 つでもあれば全事実。分かった範囲の参照は残す）。
         """
         refs = set()
-        unrecorded = set()
+        unrecorded = set(unrecorded)
+        if any(type(reason) is not str or not reason for reason in unrecorded):
+            raise TypeError("an unrecorded dependence states its reason")
         seen = set()
         stack = list(handles)
         if not stack:
