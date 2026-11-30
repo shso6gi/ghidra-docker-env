@@ -109,7 +109,10 @@ Other undefined operations, from the operand values:
   (``INT_AND`` with ``width - 1`` feeding the shift in the same instruction)
   and that was not already in range taints ``SHIFT_COUNT_OUT_OF_RANGE``;
 * a floating-point to integer conversion (``TRUNC``) of a NaN, an infinity or
-  an out-of-range value taints ``FP_TO_INTEGER_OUT_OF_RANGE``;
+  an out-of-range value taints ``FP_TO_INTEGER_OUT_OF_RANGE``; ``TRUNC`` is
+  signed, and Ghidra's AArch64 model emits it for the unsigned ``fcvtzu`` too,
+  so one whose result is negative is recorded (``NEGATIVE_FP_TO_INTEGER``,
+  #331) as a conversion that may be undefined;
 * a floating-point result of the emulator that differs from the IEEE 754
   result of the same operands taints ``FP_EMULATION_MISMATCH``.
 
@@ -1234,6 +1237,10 @@ class ValueMonitor:
             if None in results:
                 self._count("fp_to_integer_out_of_range")
                 return None, frozenset({HazardKind.FP_TO_INTEGER_OUT_OF_RANGE}), None
+            if self.ub_rules and any(r < 0 for r in results):
+                # U_RUN kept (#331): undefined if the destination is unsigned,
+                # which TRUNC does not say (fcvtzu is TRUNC in Ghidra's model)
+                self.event("NEGATIVE_FP_TO_INTEGER")
             expected = ieee.to_int_truncated(machine[0].bits, fmt, out.size)
             extra = NO_TAINT if len(results) == 1 else frozenset({HazardKind.FP_ROUNDING_SENSITIVE})
             return None, extra, None if expected is None else _mask(expected, out.size)

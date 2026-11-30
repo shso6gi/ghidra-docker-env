@@ -117,6 +117,9 @@ class RuleEvent(str, Enum):
     VARYING_IMAGE_OFFSET = "VARYING_IMAGE_OFFSET"
     RETURN_UNCHECKED = "RETURN_UNCHECKED"        # a return to a call whose return address was not reported
     RETURN_PAST_FRAMES = "RETURN_PAST_FRAMES"    # a return to an outer call's return address
+    # a conversion to a negative integer: undefined if the destination is
+    # unsigned, and P-code ``TRUNC`` does not keep the destination's signedness
+    NEGATIVE_FP_TO_INTEGER = "NEGATIVE_FP_TO_INTEGER"
     # U_SRC observations: what the binary executed, not a judgement on the source
     NEGATIVE_LEFT_SHIFT = "NEGATIVE_LEFT_SHIFT"  # INT_LEFT of a negative value at int width or wider
     # (derived from ``ExecutionResult.integer_overflows``, not counted by the rules)
@@ -298,11 +301,16 @@ UB_TABLE: Tuple[UbRow, ...] = (
     ),
     UbRow(
         UbKind.FP_TO_INTEGER, _R, ("6.3.1.4p1",),
-        "a conversion of a NaN, an infinity or an out-of-range value to an integer is DETECTED",
+        "a conversion of a NaN, an infinity or a value outside the signed range of its width is "
+        "refused; a conversion to a negative value is kept.  P-code TRUNC does not keep the "
+        "destination's signedness (Ghidra's AArch64 model emits it for fcvtzu as for fcvtzs), so "
+        "an unsigned conversion of [2^(n-1), 2^n) looks out of range and one of a value <= -1 (UB) "
+        "looks in range: neither is DETECTED, and the second never closes M1",
         "none",
-        hazards=((HazardKind.FP_TO_INTEGER_OUT_OF_RANGE, _DET),),
+        hazards=((HazardKind.FP_TO_INTEGER_OUT_OF_RANGE, _SUS),),
+        kept_events=(RuleEvent.NEGATIVE_FP_TO_INTEGER,),
         exercised_by_operations=("TRUNC",),
-        requires=(_FP,),
+        requires=(_FP, _UB_RULES),
     ),
     UbRow(
         UbKind.ADDRESS_PLACEMENT, _R, ("6.5.8p5", "6.5.6p9", "6.3.2.3p6"),

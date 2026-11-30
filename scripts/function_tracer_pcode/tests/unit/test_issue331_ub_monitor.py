@@ -113,8 +113,11 @@ def test_detected_comes_only_from_rules_the_binary_and_the_abi_decide():
     detected = {kind for item in UB_TABLE for kind, state in item.hazards if state is MonitorState.DETECTED}
     assert detected == {
         H.READ_ONLY_IMAGE_WRITE, H.DEAD_STACK_ACCESS, H.STACK_POINTER_ABOVE_ENTRY, H.RETURN_TARGET_MISMATCH,
-        H.CALLEE_SAVED_ENTRY_VALUE_USED, H.FP_TO_INTEGER_OUT_OF_RANGE,
+        H.CALLEE_SAVED_ENTRY_VALUE_USED,
     }
+    # P-code TRUNC does not keep the destination's signedness (fcvtzu is TRUNC in Ghidra's AArch64 model)
+    assert {state for item in UB_TABLE for k, state in item.hazards if k is H.FP_TO_INTEGER_OUT_OF_RANGE} == {
+        MonitorState.SUSPECTED}
     # what depends on the loader's model or on the analysis is never DETECTED
     for kind in (H.ADDRESS_OUTSIDE_PROGRAM_STORAGE, H.UNESTABLISHED_ADDRESS_BASE, H.CALLER_FRAME_ACCESS,
                  H.CALL_TARGET_NOT_KNOWN_ENTRY, H.INPUT_DEPENDENT_ADDRESS, H.UNDEFINED_MEMORY_READ):
@@ -446,6 +449,24 @@ def test_a_negative_left_shift_is_recorded_never_refused():
     assert monitor_record(result).u_run_closed
 
 
+def _double_bits(value):
+    import struct
+    return struct.unpack("<Q", struct.pack("<d", value))[0]
+
+
+@pytest.mark.parametrize("value, kept", [(-2.5, True), (-0.5, False), (2.5, False)])
+def test_a_conversion_to_a_negative_integer_is_kept_and_leaves_m1_open(value, kept):
+    # (unsigned)-2.5 is undefined and (int)-2.5 is not; TRUNC says neither, so M1 stays open
+    m = _machine(arguments=(("x0", 0), ("x1", _double_bits(value))))
+    m.ins(op("TRUNC", U(0x10, 4), R(0x4008, 8)), op("INT_ZEXT", R(0x4000, 8), U(0x10, 4)))
+    result = m.ret()
+    assert result.hazards == ()
+    assert (dict(result.ub_rule_events).get("NEGATIVE_FP_TO_INTEGER", 0) == 1) is kept
+    expected = MonitorState.UNVERIFIABLE_KEPT if kept else MonitorState.CHECKED_ABSENT
+    assert _state(result, UbKind.FP_TO_INTEGER) is expected
+    assert monitor_record(result).u_run_closed is not kept
+
+
 def test_input_derived_return_values_stay_reliable():
     m = _machine()
     m.ins(op("INT_MULT", X0R, X0R, C(3, 8)))
@@ -567,7 +588,7 @@ def test_a_doubt_that_reached_the_returned_value_is_recorded_on_its_row():
     assert overflowed.hazards == ()
     assert _state(overflowed, UbKind.SIGNED_OVERFLOW) is MonitorState.SUSPECTED and not m1_closed(overflowed, overflowed)
     converted = _clean(observed_registers=(("x0", ObservedRegister(1, 8, None, 0, ("FP_TO_INTEGER_OUT_OF_RANGE",))),))
-    assert _state(converted, UbKind.FP_TO_INTEGER) is MonitorState.DETECTED
+    assert _state(converted, UbKind.FP_TO_INTEGER) is MonitorState.SUSPECTED
     # a returned pointer is valid C: only its value depends on the placement
     pointer = _clean(observed_registers=(("x0", ObservedRegister(1, 8, None, 0, ("IMAGE_ADDRESS",))),))
     assert _state(pointer, UbKind.ADDRESS_PLACEMENT) is MonitorState.CHECKED_ABSENT
