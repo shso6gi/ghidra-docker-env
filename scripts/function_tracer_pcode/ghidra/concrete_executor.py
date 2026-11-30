@@ -75,7 +75,7 @@ from scripts.function_tracer_pcode.concrete.run_observer import (
 from scripts.function_tracer_pcode.concrete.storage import StorageLocation
 
 DEFAULT_TIME_LIMIT_SECONDS = 60.0
-EXECUTOR_VERSION = "pcode-emulator-executor-v3"
+EXECUTOR_VERSION = "pcode-emulator-executor-v4"
 # Zero-filling a larger block would cost more than any run needs; such a
 # block stays undefined.
 MAX_ZERO_FILL_BYTES = 64 << 20
@@ -537,18 +537,24 @@ class PcodeEmulatorExecutor:
         self._memory_space = str(program.getAddressFactory().getDefaultAddressSpace().getName())
         self._image = []
         code, writable, image_ranges = [], [], []
+        read_only, external_blocks = [], []
         import jpype
 
         for block in memory.getBlocks():
             start = block.getStart()
-            if block.isExternalBlock() or not start.isMemoryAddress():
-                continue
-            if str(start.getAddressSpace().getName()) != self._memory_space:
+            if not start.isMemoryAddress() or str(start.getAddressSpace().getName()) != self._memory_space:
                 continue
             size = int(block.getSize())
+            if block.isExternalBlock():
+                # the loader's storage of external symbols (#331): not the program's
+                external_blocks.append((int(start.getOffset()), int(start.getOffset()) + size))
+                continue
             # every block of the image, initialized or not (``.bss``): the
             # provenance of addresses (``concrete.value_monitor``)
             image_ranges.append((int(start.getOffset()), int(start.getOffset()) + size))
+            if not block.isWrite() and not block.isExecute():
+                # read-only data (#331): a store into it modifies a const object
+                read_only.append((int(start.getOffset()), int(start.getOffset()) + size))
             if not block.isInitialized():
                 continue
             data = jpype.JArray(jpype.JByte)(size)
@@ -560,17 +566,26 @@ class PcodeEmulatorExecutor:
             if block.isWrite():
                 writable.append((begin, begin + size))
         externals = []
+        entries = []
         for function in program.getFunctionManager().getFunctions(True):
-            if not function.isThunk():
+            entry = function.getEntryPoint()
+            if function.isExternal() or not entry.isMemoryAddress():
                 continue
-            target = function.getThunkedFunction(True)
-            if target is not None and target.isExternal():
-                externals.append((int(function.getEntryPoint().getOffset()), str(target.getName())))
+            if function.isThunk():
+                target = function.getThunkedFunction(True)
+                if target is not None and target.isExternal():
+                    externals.append((int(entry.getOffset()), str(target.getName())))
+                    continue
+            # the entry of a function Ghidra knows (#331: an indirect call's target)
+            entries.append(int(entry.getOffset()))
         self._zero = self._zero_initialized(program, memory)
         self._code = tuple(sorted(code))
         self._image_ranges = tuple(sorted(image_ranges))
         self._writable = tuple(sorted(writable))
         self._externals = tuple(sorted(externals))
+        self._function_entries = tuple(sorted(set(entries)))
+        self._read_only = tuple(sorted(read_only))
+        self._external_blocks = tuple(sorted(external_blocks))
         self._write_page_limit = write_page_limit
         self._program_facts = {
             "sha256": str(program.getExecutableSHA256() or ""),
@@ -646,7 +661,7 @@ class PcodeEmulatorExecutor:
 
     def _setup(self, request: ExecutionRequest) -> RunSetup:
         names = [name for name, _ in request.entry_state.registers]
-        names += list(request.observe_registers) + [self.abi.stack_pointer]
+        names += list(request.observe_registers) + [self.abi.stack_pointer, self.abi.return_address_register]
         facts = []
         for name in dict.fromkeys(names):
             register = self._language.getRegister(name)
@@ -670,6 +685,13 @@ class PcodeEmulatorExecutor:
             processor=str(self._language.getProcessor()),
             zero_initialized_ranges=self._zero.ranges,
             c_int_bytes=self.abi.c_int_bytes,
+            # the input-validity rules' facts (#331)
+            ub_rule_facts=True,
+            function_entries=self._function_entries,
+            read_only_ranges=self._read_only,
+            external_ranges=self._external_blocks,
+            return_address_register=self.abi.return_address_register,
+            entry_value_registers=self.abi.entry_value_registers(),
             **kwargs,
         )
 

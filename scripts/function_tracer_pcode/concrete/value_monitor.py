@@ -109,7 +109,10 @@ Other undefined operations, from the operand values:
   (``INT_AND`` with ``width - 1`` feeding the shift in the same instruction)
   and that was not already in range taints ``SHIFT_COUNT_OUT_OF_RANGE``;
 * a floating-point to integer conversion (``TRUNC``) of a NaN, an infinity or
-  an out-of-range value taints ``FP_TO_INTEGER_OUT_OF_RANGE``;
+  an out-of-range value taints ``FP_TO_INTEGER_OUT_OF_RANGE``; ``TRUNC`` is
+  signed, and Ghidra's AArch64 model emits it for the unsigned ``fcvtzu`` too,
+  so one whose result is negative is recorded (``NEGATIVE_FP_TO_INTEGER``,
+  #331) as a conversion that may be undefined;
 * a floating-point result of the emulator that differs from the IEEE 754
   result of the same operands taints ``FP_EMULATION_MISMATCH``.
 
@@ -149,6 +152,21 @@ follow.  Limits: the image ranges and the frame are the executor's, so an
 address computed from other constants, an integer that coincides with an
 image address (refused, never confirmed) are not distinguished.
 
+Origins (#331, F0).  Two marks travel with the taints but are not doubts:
+``ValueOrigin.INPUT`` on the bound bytes of the argument registers and
+``ValueOrigin.ENTRY`` on the callee-saved registers whose entry value the
+caller owns.  A value computed from an input is the normal case (the function
+computes its result from its inputs), so an origin never makes a value
+unreliable and never becomes a hazard by itself; only the input-validity rules
+read it: an input-decided branch is noted (``input_branch_seen``), an input in
+an indirect target refuses the run, and an entry value used other than by a
+move (``COPY``, the extensions, ``SUBPIECE``, ``PIECE``, an identity ``INT_OR``
+/ ``INT_XOR`` / ``INT_ADD`` / ``INT_SUB`` / ``INT_AND`` or a shift by 0, a
+store) is an uninitialised read (``CALLEE_SAVED_ENTRY_VALUE_USED``).  Load and
+store addresses are classified by ``RunObserver`` from ``address_marks``.
+Origins exist only when the observer enables the rules (``ub_rules``): a run
+replayed from a trace without the facts they need has none.
+
 Sinks.  A taint or a divergent fact that reaches a branch condition, a
 computed branch target or a load/store address is a hazard of the run (the
 path itself depends on it).  At return, ``observe`` reports how many low
@@ -176,6 +194,7 @@ transformations are not modelled.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from scripts.function_tracer_pcode.concrete import ieee
@@ -239,6 +258,32 @@ MASKING = frozenset({"INT_OR", "INT_XOR", "INT_AND"})
 # unspecified or undefined in C, and different between builds of one source).
 NULL_TESTS = frozenset({"INT_EQUAL", "INT_NOTEQUAL"})
 POINTER_BYTES = 8
+
+
+class ValueOrigin(str, Enum):
+    """Where a value came from (#331): not a doubt, never a hazard by itself."""
+
+    INPUT = "ORIGIN_INPUT"
+    ENTRY = "ORIGIN_ENTRY"
+
+
+ORIGINS: FrozenSet[object] = frozenset(ValueOrigin)
+INPUT_ORIGIN = ValueOrigin.INPUT
+ENTRY_ORIGIN = ValueOrigin.ENTRY
+# Operations that only move a value (with the identities below).
+ORIGIN_MOVES = frozenset({"COPY", "INT_ZEXT", "INT_SEXT", "SUBPIECE", "PIECE"})
+# Operations that are a move for one value of their other operand: MIPS
+# ``move`` is ``or rd, rs, $zero``; a shift by 0 sign-extends on MIPS.
+IDENTITY_CANDIDATES = frozenset({
+    "INT_OR", "INT_XOR", "INT_ADD", "INT_SUB", "INT_AND", "INT_LEFT", "INT_RIGHT", "INT_SRIGHT",
+})
+# Operations whose operands are sinks handled elsewhere (a store's value is moved).
+_ORIGIN_SINK_OPS = frozenset({"CBRANCH", "BRANCHIND", "CALLIND", "RETURN", "LOAD", "STORE", "BRANCH", "CALL"})
+
+
+def doubts(kinds) -> FrozenSet[HazardKind]:
+    """The doubts among ``kinds`` (origins removed)."""
+    return frozenset(kind for kind in kinds if type(kind) is HazardKind)
 
 
 @dataclass(frozen=True)
@@ -455,8 +500,14 @@ class ValueMonitor:
         processor: str,
         c_int_bytes: int = 0,
         image_ranges: Sequence[Tuple[int, int]] = (),
+        ub_rules: bool = False,
     ):
         self._big_endian = big_endian
+        # the input-validity rules (#331): origins, the entry-value rule, events
+        self.ub_rules = ub_rules
+        self.input_branch_seen = False
+        self.origin_complete = True
+        self.rule_events: Dict[str, int] = {}
         self._processor = processor
         # (start, end) ranges of the loaded program image; a pointer-sized
         # constant or loaded value inside them is an image address.
@@ -500,11 +551,20 @@ class ValueMonitor:
     def _in_image(self, value: int) -> bool:
         return any(start <= value < end for start, end in self._image_ranges)
 
-    def seed(self, space: str, offset: int, size: int, byte_count: int, kind: HazardKind) -> None:
-        """The low ``byte_count`` bytes of a register hold an address at entry."""
+    def seed(self, space: str, offset: int, size: int, byte_count: int, kind) -> None:
+        """The low ``byte_count`` bytes of a register hold an address (a
+        ``HazardKind``) or a value of an origin (``ValueOrigin``) at entry."""
         for k in range(min(byte_count, size)):
             key = self._byte(space, offset, size, k)
             self._taint[key] = self._taint.get(key, NO_TAINT) | {kind}
+
+    def event(self, name: str, count: int = 1) -> None:
+        """Count a rule event (``concrete.ub_monitor.RuleEvent``)."""
+        self.rule_events[name] = self.rule_events.get(name, 0) + count
+
+    def marks(self, vn) -> FrozenSet[object]:
+        """Every mark of ``vn``'s value: its doubts, address kinds and origins."""
+        return union_of(self._taints(vn))
 
     def _settle_load(self) -> None:
         if self._pending_load is not None:
@@ -621,7 +681,37 @@ class ValueMonitor:
         request = self._value_request(index, op)
         if not request.inputs and op.mnemonic in MASKING and self._pointer_operand(op):
             return ValueRequest(True, request.output)
+        if not request.inputs and self._entry_move_candidate(op):
+            return ValueRequest(True, request.output)
         return request
+
+    def _entry_move_candidate(self, op) -> bool:
+        """Whether an entry value may be moved by ``op`` (its values decide)."""
+        if not self.ub_rules or op.mnemonic not in IDENTITY_CANDIDATES or not self._taint:
+            return False
+        return any(
+            vn.space != CONST_SPACE and any(ENTRY_ORIGIN in t for t in self._taints(vn)) for vn in op.inputs
+        )
+
+    def _entry_moved(self, op, values, carriers) -> Optional[bool]:
+        """Whether ``op`` only moves the entry value(s) of the operands ``carriers``
+        (``None``: the values needed to tell were not supplied)."""
+        m = op.mnemonic
+        if m in ORIGIN_MOVES:
+            return True
+        if m not in IDENTITY_CANDIDATES or len(op.inputs) != 2 or len(carriers) != 1:
+            return False
+        if values is None:
+            return None
+        carrier = carriers[0]
+        other = values[1 - carrier]
+        size = op.inputs[1 - carrier].size
+        if m in ("INT_OR", "INT_XOR", "INT_ADD"):
+            return _mask(other, size) == 0
+        if m == "INT_AND":
+            return _mask(other, size) == _mask(-1, size)
+        # INT_SUB and the shifts move their first operand only
+        return carrier == 0 and _mask(other, size) == 0
 
     def _value_request(self, index: int, op) -> ValueRequest:
         m = op.mnemonic
@@ -644,8 +734,20 @@ class ValueMonitor:
         return NO_REQUEST
 
     def _hazard(self, kinds, detail: str) -> None:
-        for kind in sorted(kinds, key=lambda k: k.value):
+        for kind in sorted(doubts(kinds), key=lambda k: k.value):
             self.hazards.append((kind, detail))
+
+    def _origins_at(self, kinds, use: str, where: str) -> None:
+        """Origins reaching a sink (``use``: condition / target / address / return)."""
+        if not self.ub_rules:
+            return
+        if ENTRY_ORIGIN in kinds:
+            self._hazard({HazardKind.CALLEE_SAVED_ENTRY_VALUE_USED}, f"entry value in {use}{where}")
+        if INPUT_ORIGIN in kinds:
+            if use == "branch condition":
+                self.input_branch_seen = True
+            elif use == "branch target":
+                self._hazard({HazardKind.INPUT_DEPENDENT_CONTROL_TARGET}, f"input in {use}{where}")
 
     # ------------------------------------------------------ overflow sites
 
@@ -717,15 +819,16 @@ class ValueMonitor:
         """Apply ``op`` to the shadow.  ``values`` are the operand values when supplied."""
         self._settle_load()
         self._expected_output = None
-        request = self.value_request(index, op)
-        if request.inputs and values is None:
-            if op.mnemonic in FP_OPS or op.mnemonic == "CALLOTHER":
-                self.fp_complete = False
-            if not self._value_request(index, op).inputs:
+        base = self._value_request(index, op)
+        if values is None:
+            if base.inputs:
+                if op.mnemonic in FP_OPS or op.mnemonic == "CALLOTHER":
+                    self.fp_complete = False
+                if op.mnemonic not in FP_OPS:
+                    self.integer_complete = False
+            elif op.mnemonic in MASKING and self._pointer_operand(op):
                 # asked only to recognise a move of a pointer
                 self.address_complete = False
-            elif op.mnemonic not in FP_OPS:
-                self.integer_complete = False
         m = op.mnemonic
         inputs = op.inputs
         taints = [self._taints(vn) for vn in inputs]
@@ -738,14 +841,22 @@ class ValueMonitor:
         union = frozenset().union(*[frozenset().union(*t) for t in taints]) if taints else NO_TAINT
         if self._fact_at and m not in ("LOAD", "STORE"):
             self._consume_inputs(op, facts, where)
+        if self.ub_rules and m not in _ORIGIN_SINK_OPS and ENTRY_ORIGIN in union:
+            self._entry_use(op, values, taints, where)
 
         # sinks
         if m == "CBRANCH" and len(inputs) == 2:
-            self._sink(union_of(taints[1]), facts[1], values[1] if values else None, inputs[1].size, where, "branch condition")
+            kinds = union_of(taints[1])
+            self._origins_at(kinds, "branch condition", where)
+            self._sink(kinds, facts[1], values[1] if values else None, inputs[1].size, where, "branch condition")
             return None
         if m in ("BRANCHIND", "CALLIND", "RETURN") and inputs:
             # a branch target is an address: its provenance is no doubt
-            self._sink(union_of(taints[0]) - ADDRESS_KINDS, facts[0], values[0] if values else None, inputs[0].size, where, "branch target")
+            kinds = union_of(taints[0])
+            self._origins_at(kinds, "branch target", where)
+            if self.ub_rules and m == "BRANCHIND" and INPUT_ORIGIN not in kinds:
+                self.event("INDIRECT_BRANCH")
+            self._sink(kinds - ADDRESS_KINDS, facts[0], values[0] if values else None, inputs[0].size, where, "branch target")
             return None
         if m in ("LOAD", "STORE"):
             if m == "LOAD" and self.value_request(index, op).output:
@@ -773,6 +884,13 @@ class ValueMonitor:
         fact, extra = self._integer(index, op, values, facts)
         if extra:
             out_taints = [t | extra for t in out_taints]
+        if self.ub_rules and m == "INT_LEFT" and values and len(values) == 2:
+            width = inputs[0].size
+            # U_SRC: recorded, never refused (#331 Q3): a machine shift of a
+            # negative value is also a compiled multiplication or unsigned shift
+            if width >= min(self._narrow_below, POINTER_BYTES) and _signed(values[0], width) < 0 \
+                    and 0 < values[1] < 8 * width:
+                self.event("NEGATIVE_LEFT_SHIFT")
         self._write(out, out_taints, fact)
         if self._next_instruction_taint:
             # the instruction's own guard fired: what it writes from now on
@@ -780,11 +898,22 @@ class ValueMonitor:
             self._next_instruction_taint = NO_TAINT
         return None
 
+    def _entry_use(self, op, values, taints, where: str) -> None:
+        """An entry value reached ``op``: a move, or a use (an uninitialised read)."""
+        carriers = [k for k, ts in enumerate(taints) if any(ENTRY_ORIGIN in t for t in ts)]
+        moved = self._entry_moved(op, values, carriers)
+        if moved is None:
+            self.origin_complete = False
+        elif moved:
+            self.event("ENTRY_VALUE_MOVE")
+        else:
+            self._hazard({HazardKind.CALLEE_SAVED_ENTRY_VALUE_USED}, f"entry value used by {op.mnemonic}{where}")
+
     def _propagate(self, m: str, op, taints, union, values=None) -> List[FrozenSet[HazardKind]]:
         result = self._propagate_taints(m, op, taints, union)
         if not union & ADDRESS_KINDS:
             return result
-        sides = [union_of(t) for t in taints]
+        sides = [doubts(union_of(t)) for t in taints]
 
         def pointer(kinds) -> bool:      # a pointer, not bits of one
             return bool(kinds) and kinds <= POINTER_KINDS
@@ -849,6 +978,7 @@ class ValueMonitor:
         return [union] * out.size
 
     def _sink(self, kinds, fact, value, size, where, what) -> None:
+        kinds = doubts(kinds)
         if fact is not None:
             divergent = False
             if isinstance(fact, WrapFact):
@@ -1107,6 +1237,10 @@ class ValueMonitor:
             if None in results:
                 self._count("fp_to_integer_out_of_range")
                 return None, frozenset({HazardKind.FP_TO_INTEGER_OUT_OF_RANGE}), None
+            if self.ub_rules and any(r < 0 for r in results):
+                # U_RUN kept (#331): undefined if the destination is unsigned,
+                # which TRUNC does not say (fcvtzu is TRUNC in Ghidra's model)
+                self.event("NEGATIVE_FP_TO_INTEGER")
             expected = ieee.to_int_truncated(machine[0].bits, fmt, out.size)
             extra = NO_TAINT if len(results) == 1 else frozenset({HazardKind.FP_ROUNDING_SENSITIVE})
             return None, extra, None if expected is None else _mask(expected, out.size)
@@ -1263,6 +1397,8 @@ class ValueMonitor:
         self._consume(vn, "ADDRESS", where)
         # an address operand is an address: its provenance is no doubt
         taint = union_of(self._taints(vn)) - ADDRESS_KINDS
+        if self.ub_rules and ENTRY_ORIGIN in taint:
+            self._hazard({HazardKind.CALLEE_SAVED_ENTRY_VALUE_USED}, f"entry value in an address{where}")
         fact, unresolved = self._read_fact(vn)
         self._sink(taint | unresolved, fact, actual_address, vn.size, where, "address")
 
@@ -1279,6 +1415,8 @@ class ValueMonitor:
         self._consume(value, "STORE", where)
         fact, unresolved = self._read_fact(value)
         taints = self._taints(value)
+        if self.ub_rules and any(ENTRY_ORIGIN in t for t in taints):
+            self.event("ENTRY_VALUE_MOVE")          # saving a callee-saved register
         if unresolved:
             taints = [t | unresolved for t in taints]
         self._write(_Vn(space, address, size), taints, fact)
@@ -1303,6 +1441,9 @@ class ValueMonitor:
             kinds.add(SIGNED_OVERFLOW)
             reliable = 0
         for k, taint in enumerate(self._taints(vn)):
+            if self.ub_rules and ENTRY_ORIGIN in taint:
+                self._hazard({HazardKind.CALLEE_SAVED_ENTRY_VALUE_USED}, f"entry value returned{where}")
+            taint = doubts(taint)
             if taint:
                 kinds |= taint
                 reliable = min(reliable, k)
@@ -1340,7 +1481,7 @@ class ValueMonitor:
         if not self._low_aligned(vn, location) or location[2] != fact.size:
             return 0, ()
         taints = self._taints(vn)
-        if any(taints[k] for k in range(fact.size)):
+        if any(doubts(taints[k]) for k in range(fact.size)):
             return 0, ()
         if any(self._fact_at.get(self._byte(space, offset, size, k)) != location for k in range(fact.size)):
             return 0, ()

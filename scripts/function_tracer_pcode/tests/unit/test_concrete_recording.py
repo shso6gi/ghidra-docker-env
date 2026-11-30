@@ -228,4 +228,7 @@ def test_an_index_computed_without_addresses_stays_reliable_on_real_code():
 @pytest.mark.parametrize("name", ["arm64_ptrsyn_writable_global_read", "mips64_ptrsyn_bss_read"])
 def test_reads_of_writable_program_data_are_recorded_on_real_code(name):
     result, observed = _x0(name)
-    assert result.writable_image_reads and result.hazards == () and observed.reliable_low_bytes == 8
+    assert result.writable_image_reads and observed.reliable_low_bytes == 8
+    # ``g_table[x & 3]`` indexes an object with the input (#331, Q1 plan A): refused as well
+    expected = {HazardKind.INPUT_DEPENDENT_ADDRESS} if name == "arm64_ptrsyn_writable_global_read" else set()
+    assert set(result.hazard_kinds()) == expected

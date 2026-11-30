@@ -3,8 +3,9 @@
 
 ``compare_runs`` returns either a ``ConcreteDifference`` -- both calls
 completed without a hazard, both were examined by the floating-point, the
-integer-UB and the address-provenance monitors, neither read writable program
-data it had not written, and the observed return values differ -- or a
+integer-UB and the address-provenance monitors and by the input-validity
+rules (#331), neither read writable program data it had not written, and the
+observed return values differ -- or a
 ``ConcreteNoEvidence`` with the reason nothing was established.
 
 Writable program data (``.data``, ``.bss``, the GOT) holds the program's
@@ -44,6 +45,7 @@ class NoEvidenceReason(str, Enum):
     FP_OPERATIONS_NOT_TRACKED = "FP_OPERATIONS_NOT_TRACKED"
     INTEGER_UB_NOT_TRACKED = "INTEGER_UB_NOT_TRACKED"
     ADDRESS_PROVENANCE_NOT_TRACKED = "ADDRESS_PROVENANCE_NOT_TRACKED"
+    UB_RULES_NOT_TRACKED = "UB_RULES_NOT_TRACKED"
     WRITABLE_IMAGE_READ = "WRITABLE_IMAGE_READ"
     OBSERVATION_MISSING = "OBSERVATION_MISSING"
     OBSERVATION_REFUSED = "OBSERVATION_REFUSED"
@@ -92,6 +94,10 @@ def compare_runs(
     for side, run in enumerate(runs):
         if not run.address_provenance_tracked:
             return ConcreteNoEvidence(NoEvidenceReason.ADDRESS_PROVENANCE_NOT_TRACKED, side=side)
+    for side, run in enumerate(runs):
+        if not run.ub_rules_tracked:
+            # the input-validity rules (#331) did not run on every operation
+            return ConcreteNoEvidence(NoEvidenceReason.UB_RULES_NOT_TRACKED, side=side)
     for side, run in enumerate(runs):
         if run.writable_image_reads:
             return ConcreteNoEvidence(NoEvidenceReason.WRITABLE_IMAGE_READ, side=side)

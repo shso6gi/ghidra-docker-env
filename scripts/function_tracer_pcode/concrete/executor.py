@@ -200,6 +200,60 @@ class HazardKind(str, Enum):
     # cancel the placement): never cancelled.
     ADDRESS_BITS = "ADDRESS_BITS"
 
+    # The input-validity rules (#331, F0; ``concrete.ub_monitor`` maps each to
+    # its UB row and state).  Observed violations (``DETECTED``): established
+    # from the binary's own facts and the ABI alone, never from how Ghidra's
+    # loader placed something.
+    #
+    # A STORE into a block that is neither writable nor code (``.rodata``):
+    # modifying a const object or a string literal (C11 6.7.3p6, 6.4.5p7).
+    READ_ONLY_IMAGE_WRITE = "READ_ONLY_IMAGE_WRITE"
+    # An access through an address computed from the stack pointer, below the
+    # stack pointer of its instruction (the lower of the values before and
+    # after it): an object whose lifetime ended (6.2.4p2).  AAPCS64 and MIPS
+    # n64 have no red zone.
+    DEAD_STACK_ACCESS = "DEAD_STACK_ACCESS"
+    # The stack pointer moved above its value at entry: the function freed its
+    # caller's storage (a variable-length array of negative size).
+    STACK_POINTER_ABOVE_ENTRY = "STACK_POINTER_ABOVE_ENTRY"
+    # A RETURN went to an address no CALL of the run left as a return address
+    # (a return address overwritten through an out-of-bounds store).
+    RETURN_TARGET_MISMATCH = "RETURN_TARGET_MISMATCH"
+    # The value a callee-saved register held at entry (the caller's, which the
+    # function may only save and restore) was used other than by a move: an
+    # automatic object read before it was initialised (6.3.2.1p2).
+    CALLEE_SAVED_ENTRY_VALUE_USED = "CALLEE_SAVED_ENTRY_VALUE_USED"
+    #
+    # Conservative refusals (``UNVERIFIABLE_REFUSED``): the binary cannot show
+    # whether the run was valid, so it is not evidence.
+    #
+    # A load or store address computed from an input (an argument register):
+    # an index into an object whose bounds the binary does not keep, or an
+    # integer the caller passed as a pointer -- the function-unit input domain
+    # gives a pointer argument no object (Q1, plan A).
+    INPUT_DEPENDENT_ADDRESS = "INPUT_DEPENDENT_ADDRESS"
+    # An indirect branch, call or return target computed from an input.
+    INPUT_DEPENDENT_CONTROL_TARGET = "INPUT_DEPENDENT_CONTROL_TARGET"
+    # An indirect call to an address that is no entry of a function Ghidra
+    # knows, nor an external function's.
+    CALL_TARGET_NOT_KNOWN_ENTRY = "CALL_TARGET_NOT_KNOWN_ENTRY"
+    # An access at or above the stack pointer at entry: the caller's frame.
+    # The stack-argument area the ABI gives the callee is there too, and the
+    # binary alone does not show whether the function has stack arguments.
+    CALLER_FRAME_ACCESS = "CALLER_FRAME_ACCESS"
+    # An access outside every block of the loaded program and outside the
+    # stack, or into the block of external symbols: an invalid pointer, or a
+    # pointer the loader did not resolve (an external symbol, a relocation it
+    # did not apply) -- the run cannot tell which.
+    ADDRESS_OUTSIDE_PROGRAM_STORAGE = "ADDRESS_OUTSIDE_PROGRAM_STORAGE"
+    # An address in the stack not computed from the stack pointer, or in the
+    # program image but computed from it: no base could be established.
+    UNESTABLISHED_ADDRESS_BASE = "UNESTABLISHED_ADDRESS_BASE"
+    # The stack offset one load or store uses changed during the run (relative
+    # to its function's frame) after a branch decided by an input: an index
+    # the input bounds through the control flow (Q2, plan B_stack).
+    VARYING_STACK_OFFSET_AFTER_INPUT_BRANCH = "VARYING_STACK_OFFSET_AFTER_INPUT_BRANCH"
+
 
 @dataclass(frozen=True)
 class Hazard:
@@ -286,6 +340,18 @@ class ExecutionResult:
     # Every operation whose signed result overflowed, by address (#314).
     integer_overflows: Tuple[IntegerOverflow, ...] = ()
     detail: str = ""
+    # The input-validity rules (#331, F0) ran on every operation they needed:
+    # the program facts they read were reported with the setup (a version 4
+    # trace) and every value they asked for arrived (the stack pointer, the
+    # return address, the operands of a possible move of an entry value).  A
+    # result that does not say so is not compared (fail closed).
+    ub_rules_tracked: bool = False
+    # What those rules saw that is not a hazard, by event name
+    # (``concrete.ub_monitor.RuleEvent``): how often each rule was applied and
+    # the observations it records without refusing (``UNVERIFIABLE_KEPT``).
+    # The run's monitor record (``concrete.ub_monitor.monitor_record``) is
+    # derived from this, the hazards and ``operation_counts``.
+    ub_rule_events: Tuple[Tuple[str, int], ...] = ()
 
     def observed(self, register: str) -> Optional[ObservedRegister]:
         for name, value in self.observed_registers:

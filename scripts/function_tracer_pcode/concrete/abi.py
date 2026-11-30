@@ -130,6 +130,17 @@ class AbiModel:
     # Read only to tell a contradiction from compatible evidence (Issue #327);
     # False is the safe default (a refusal is then never derived from it).
     single_class_return: bool = False
+    # Callee-saved registers whose entry value the convention lets a callee
+    # use, not only save and restore (#331): the MIPS global pointer, which
+    # code of the same module may address the GOT through.  The others' entry
+    # value is the caller's and is only moved (``concrete.ub_monitor``).
+    callee_saved_with_usable_entry_value: Tuple[str, ...] = ()
+
+    def entry_value_registers(self) -> Tuple[str, ...]:
+        """Callee-saved registers whose entry value a function may only move."""
+        return tuple(
+            name for name in self.callee_saved_registers if name not in self.callee_saved_with_usable_entry_value
+        )
 
     def argument_register(self, slot: ArgumentSlot) -> Optional[str]:
         table = (
@@ -249,6 +260,7 @@ _MIPS_N64 = AbiModel(
     ),
     control_register_defaults=(("fcsr", 0),),
     c_int_bytes=4,       # LP64 (n64 data model)
+    callee_saved_with_usable_entry_value=("gp",),
 )
 
 _MODELS: Mapping[AbiId, AbiModel] = {
