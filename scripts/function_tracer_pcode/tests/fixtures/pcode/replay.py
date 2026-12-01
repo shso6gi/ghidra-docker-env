@@ -130,6 +130,7 @@ def replay_recorded_pair(
     identical_fast_path: Optional[bool] = None,
     configure_checker: Optional[Callable[[Any], None]] = None,
     analysis_deadline: Any = None,
+    concrete_recording: Optional[Mapping[str, Any]] = None,
 ) -> ReplayOutcome:
     """記録と同じ production path を、記録済み object の上で 1 回走らせる。
 
@@ -180,6 +181,26 @@ def replay_recorded_pair(
         analyzer_factory=collector.wrap(_analyzer_factory),
     )
     checker.v2_dual_write_pilot_connector = build_default_cutover_connector()
+    if concrete_recording is not None:
+        # Issue #336 (E3 stage 2, AC 23): concrete execution on, the executors answered
+        # from the recording (``concrete.json``); everything else is production
+        from scripts.function_tracer_pcode.checker.concrete_replay import ConcreteReplayOptions
+        from scripts.function_tracer_pcode.core.deadline import DeadlinePolicy
+        from scripts.function_tracer_pcode.ghidra import concrete_executor
+        from scripts.function_tracer_pcode.ghidra import return_use_evidence
+        from scripts.function_tracer_pcode.tests.fixtures.pcode.concrete_recording import (
+            recorded_open_executor,
+            recorded_return_use_scan,
+        )
+
+        checker.concrete_replay = ConcreteReplayOptions(**concrete_recording["options"])
+        if analysis_deadline is None:
+            analysis_deadline = DeadlinePolicy(float(concrete_recording["analysis_deadline_seconds"]))
+        sides = {id(left): "left", id(right): "right"}
+        monkeypatch.setattr(concrete_executor, "open_executor", recorded_open_executor(concrete_recording, sides))
+        monkeypatch.setattr(
+            return_use_evidence, "scan_return_use_or_failure", recorded_return_use_scan(concrete_recording, sides),
+        )
     if configure_checker is not None:
         configure_checker(checker)
 
@@ -196,6 +217,8 @@ def replay_recorded_pair(
             binary1_content_identity=("sha256", left_header["binary"]["sha256"]),
             binary2_content_identity=("sha256", right_header["binary"]["sha256"]),
             analysis_deadline=analysis_deadline,
+            # a concrete recording names the recording run's check options (the CLI's retries)
+            retry_with_type_fix=bool(((concrete_recording or {}).get("check") or {}).get("retry_with_type_fix", False)),
         )
         payload = result.to_dict()
         finalization = getattr(result, "_canonical_finalization_context", None)

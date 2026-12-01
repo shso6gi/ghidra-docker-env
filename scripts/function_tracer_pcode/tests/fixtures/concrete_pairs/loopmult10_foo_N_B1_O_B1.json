@@ -1326,15 +1326,16 @@
     }
    ],
    "versions": {
-    "adapter": "concrete-counterexample-proof-v4",
+    "adapter": "concrete-counterexample-proof-v5",
     "executor": "pcode-emulator-executor-v4",
     "ghidra": "12.0.1",
+    "input_candidate": "concrete-input-candidate-v1",
     "input_validity": "input-validity-v1",
     "observation_claim": "return-observation-claim-v3",
     "ub_monitor_table": "ub-monitor-table-v1"
    }
   },
-  "core_digest": "b1b0eba73c77f3fa04d4e21aa99de2c5ecbeebbe10b97d2e78a18c790c79c631",
+  "core_digest": "e7cf0a4ff4f6da5803444d9f11221f3cd513d726b460223c879507e575c1bf41",
   "decisive": true,
   "difference_digest": "73b8c414ef3ee84d6b97618ab2c802e4c2e0f44b98be281625a75c16c1a9649b",
   "input_validity_level": "V1",
@@ -1437,7 +1438,7 @@
   "step_limit": 300000
  },
  "recording": {
-  "commit": "cb963865"
+  "commit": "stage2-wip"
  },
  "schema": "concrete-pair-fixture-v1",
  "sides": [
@@ -1453,7 +1454,7 @@
       "is_signed": true,
       "name": "param_1",
       "owner_entry_offset": 1050388,
-      "owner_program_id": 3766533922191198802,
+      "owner_program_id": 3766755149903402162,
       "size": 4,
       "storage": {
        "base_register_name": "x0",
@@ -1476,7 +1477,7 @@
       "is_signed": true,
       "name": "param_2",
       "owner_entry_offset": 1050388,
-      "owner_program_id": 3766533922191198802,
+      "owner_program_id": 3766755149903402162,
       "size": 4,
       "storage": {
        "base_register_name": "x1",
@@ -2990,7 +2991,7 @@
        "x0"
       ],
       "step_limit": 300000,
-      "time_limit_seconds": 59.99988679494709
+      "time_limit_seconds": 59.99990298808552
      },
      "result": {
       "address_provenance_tracked": true,
@@ -5949,7 +5950,7 @@
        "x0"
       ],
       "step_limit": 300000,
-      "time_limit_seconds": 59.935404513031244
+      "time_limit_seconds": 59.9422733169049
      },
      "result": {
       "address_provenance_tracked": true,
@@ -8908,7 +8909,7 @@
        "x0"
       ],
       "step_limit": 300000,
-      "time_limit_seconds": 59.912987439893186
+      "time_limit_seconds": 59.921706156106666
      },
      "result": {
       "address_provenance_tracked": true,
@@ -11867,7 +11868,7 @@
        "x0"
       ],
       "step_limit": 300000,
-      "time_limit_seconds": 59.75141007406637
+      "time_limit_seconds": 59.87827692297287
      },
      "result": {
       "address_provenance_tracked": true,
@@ -12457,7 +12458,7 @@
       "is_signed": true,
       "name": "param_1",
       "owner_entry_offset": 1050388,
-      "owner_program_id": 3766533927335512658,
+      "owner_program_id": 3766755155261625522,
       "size": 4,
       "storage": {
        "base_register_name": "x0",
@@ -12480,7 +12481,7 @@
       "is_signed": true,
       "name": "param_2",
       "owner_entry_offset": 1050388,
-      "owner_program_id": 3766533927335512658,
+      "owner_program_id": 3766755155261625522,
       "size": 4,
       "storage": {
        "base_register_name": "x1",
@@ -14926,7 +14927,7 @@
        "x0"
       ],
       "step_limit": 300000,
-      "time_limit_seconds": 59.95141987805255
+      "time_limit_seconds": 59.9576146970503
      },
      "result": {
       "address_provenance_tracked": true,
@@ -16877,7 +16878,7 @@
        "x0"
       ],
       "step_limit": 300000,
-      "time_limit_seconds": 59.92108443006873
+      "time_limit_seconds": 59.928976172115654
      },
      "result": {
       "address_provenance_tracked": true,
@@ -19760,7 +19761,7 @@
        "x0"
       ],
       "step_limit": 300000,
-      "time_limit_seconds": 59.78680528793484
+      "time_limit_seconds": 59.910245734034106
      },
      "result": {
       "address_provenance_tracked": true,
@@ -22643,7 +22644,7 @@
        "x0"
       ],
       "step_limit": 300000,
-      "time_limit_seconds": 59.73849033098668
+      "time_limit_seconds": 59.866276914021
      },
      "result": {
       "address_provenance_tracked": true,

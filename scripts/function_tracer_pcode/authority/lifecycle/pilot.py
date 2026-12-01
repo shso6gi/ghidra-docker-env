@@ -38,6 +38,7 @@ from scripts.function_tracer_pcode.authority.lifecycle.stream import (
     CauseObservedEventAuthority,
     DecisiveProofEventAuthority,
     ErrorEventAuthority,
+    EventIntent,
     EventType,
     EventRecorder,
     GenericReceiptBoundSolverExecutionEventAuthority,
@@ -106,6 +107,8 @@ PILOT_EVENT_TYPES = frozenset({
     EventType.EQ_CLOSURE,
     EventType.COUNTEREXAMPLE,
     EventType.ERROR,
+    # Issue #336 (E3 stage 2): the concrete evidence producer's record (no decision effect)
+    EventType.CONCRETE_EVIDENCE_RECORDED,
 })
 
 RESULT_ENTRY_OCCURRENCE_NONCE_ENV = (
@@ -1620,6 +1623,94 @@ class ProductionDualWriteEvidence:
         }
 
 
+class PreSealContext:
+    """What a pre-seal producer may see and do inside ``finish`` (Issue #336, E3 stage 2).
+
+    ``finish`` calls the producer once, after the stream is complete (deferred
+    SAT-safety observations, the comparison closure, pending EQ authorities, the
+    terminal timeout selection) and before Phase 7 finalization, the seal and the
+    decision.  The producer may
+
+    * read the **provisional decision** (``provisional()``): the candidate decision
+      and the lifecycle projection of the stream as it is now.  It is the decision
+      ``finish`` will make, because nothing the producer may publish has a decision
+      effect (``EventType.CONCRETE_EVIDENCE_RECORDED`` is a record: the reducer and
+      the candidate decision never read it);
+    * publish **record** events (``emit_records``): only when the event contract
+      admits them without a refusal (a refusal would truncate the stream and make
+      the pair a contract limitation), as one atomic transaction.  A failed
+      publication leaves no event and no producer failure: the producer's record is
+      then simply absent from the stream.
+
+    Nothing else of the session is exposed.  The producer never changes the
+    result, the ledger of the pair or the decision.
+    """
+
+    __slots__ = ("_session", "_legacy_outcome", "_prefix_stream", "_provisional", "emitted", "emission_failure")
+
+    def __init__(self, session: Any, legacy_outcome: Outcome, prefix_stream: Any) -> None:
+        self._session = session
+        self._legacy_outcome = legacy_outcome
+        self._prefix_stream = prefix_stream
+        self._provisional = None
+        #: the record events published (their sequence numbers)
+        self.emitted: Tuple[int, ...] = ()
+        #: why a publication did not happen (``None`` when nothing failed)
+        self.emission_failure: Optional[str] = None
+
+    @property
+    def result_occurrence_id(self) -> str:
+        return self._session.identity.result_occurrence_id
+
+    @property
+    def session(self) -> Any:
+        """The session, for the authority's read-only queries of its records (the
+        committed safe counterexample, the pair's stop state).  Producers must not
+        publish through it (``emit_records`` is the only publication)."""
+        return self._session
+
+    def provisional(self) -> Tuple[Outcome, Any]:
+        """``(candidate outcome, lifecycle projection)`` of the completed stream (computed once)."""
+        if self._provisional is None:
+            pilot = run_dual_write_pilot(
+                legacy_outcome=self._legacy_outcome,
+                reducer=self._session.reducer,
+                stream=self._prefix_stream,
+                terminalizations=tuple(self._session.terminalizations),
+            )
+            self._provisional = (
+                pilot.candidate.decision_receipt.outcome,
+                pilot.reduction.projection,
+            )
+        return self._provisional
+
+    def prefix_events(self) -> Tuple[Any, ...]:
+        """The recorded events of the completed stream (before the producer's records)."""
+        return tuple(self._prefix_stream.events)
+
+    def emit_records(self, intents: Sequence[EventIntent]) -> bool:
+        """Publish record events atomically, only if the contract admits them; ``True`` when published."""
+        batch = tuple(intents)
+        if self.emitted or self.emission_failure is not None:
+            raise ValueError("a pre-seal producer publishes its records once")
+        if not batch or any(
+            type(intent) is not EventIntent
+            or intent.event_type is not EventType.CONCRETE_EVIDENCE_RECORDED
+            for intent in batch
+        ):
+            raise ValueError("a pre-seal producer publishes record events only")
+        session = self._session
+        if session.stream_truncated or not session.event_contract.admits_records(batch):
+            self.emission_failure = "event_contract_not_admitted"
+            return False
+        # one atomic transaction: on any failure nothing is appended (``EventRecorder.append_many``
+        # stages every event first); the producer's own boundary records the failure
+        self.emission_failure = "emission_failed"
+        self.emitted = tuple(session.emit_many(batch))
+        self.emission_failure = None
+        return True
+
+
 class ProductionDualWritePilotConnector:
     """Default-off connector used by the production binary-check boundary."""
 
@@ -1717,7 +1808,15 @@ class ProductionDualWritePilotConnector:
         result: Any,
         *,
         case_id: str,
+        pre_seal: Optional[Callable[[PreSealContext], None]] = None,
     ) -> ProductionDualWriteEvidence:
+        """Complete, seal and decide the session.
+
+        ``pre_seal`` (Issue #336, E3 stage 2) is called once with a
+        ``PreSealContext`` after the stream is complete and before the decision;
+        it may only read the provisional decision and publish record events, and it
+        contains its own failures.
+        """
         if session.closed:
             raise ValueError("production dual-write pilot session is already closed")
         before_surface = self._legacy_surface(result)
@@ -1934,6 +2033,12 @@ class ProductionDualWritePilotConnector:
                 "terminal_timeout_candidate_selection"
             ] = terminal_timeout_candidate_selection
             session.terminalize(sequence_number, requirement_id)
+        if pre_seal is not None and not session.stream_truncated:
+            # Issue #336 (E3 stage 2): the concrete evidence producer runs here, before
+            # the decision, and its record enters this session's stream.  It cannot
+            # change the decision (record events only); its failures stay its own.
+            # the producer contains its own failures (``authority.decision.concrete_producer``)
+            pre_seal(PreSealContext(session, before_outcome, timeout_selection_stream))
         if session.phase7_runtime is not None:
             session.phase7_runtime_result = session.phase7_runtime.finalize(
                 stream_id=f"phase7-{session.identity.result_occurrence_id}",

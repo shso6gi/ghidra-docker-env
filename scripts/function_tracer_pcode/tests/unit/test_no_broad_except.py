@@ -317,11 +317,14 @@ def test_baseline_is_a_frozen_snapshot_with_stable_totals():
     # Issue #281 review 6: 引数の記憶域の照合で varnode を読む broad except を Ghidra の読み出しの例外に狭めた
     # （`call_argument` の 3 関数、-3 key / -4）
     # Issue #282: image の byte の読み出しを `analysis/program_image.py` の 1 つの入口（Q1）にした（4 関数、-4 key / -8）
+    # Issue #336 E3 第 2 段: 判定の前に走る具体実行の producer R の境界（`run_concrete_producer`）。R の中の
+    # 想定外の失敗を R の記録に閉じ、主判定・台帳・exit code を変えない（AC 17）。ユーザー承認（2026-12-01）の
+    # 例外として 1 つだけ追加（+1 key / +1）。第 1 段までは判定の後の lane の既存の handler が同じ役を持っていた
     assert baseline_totals(entries) == {
-        "keys": 575,
+        "keys": 576,
         "logged": 0,
-        "unlogged": 894,
-        "handlers": 894,
+        "unlogged": 895,
+        "handlers": 895,
     }
 
 

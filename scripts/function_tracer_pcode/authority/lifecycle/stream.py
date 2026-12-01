@@ -40,6 +40,10 @@ class EventType(str, Enum):
     EQ_CLOSURE = "EQ_CLOSURE"
     COUNTEREXAMPLE = "COUNTEREXAMPLE"
     ERROR = "ERROR"
+    #: Issue #336 (E3 stage 2): the concrete evidence producer ran before the
+    #: decision; a record with no decision effect (the reducer and the candidate
+    #: decision never read it)
+    CONCRETE_EVIDENCE_RECORDED = "CONCRETE_EVIDENCE_RECORDED"
 
 
 @dataclass(frozen=True)
@@ -433,6 +437,37 @@ class ErrorEventAuthority:
         _require_exact_strings(self.error_kind, self.error_artifact_digest)
 
 
+#: The outcomes a ``CONCRETE_EVIDENCE_RECORDED`` event may name (closed).
+CONCRETE_EVIDENCE_EVENT_OUTCOMES = frozenset({"EVIDENCE_RECORDED", "NO_EVIDENCE"})
+
+
+@dataclass(frozen=True)
+class ConcreteEvidenceEventAuthority:
+    """What the concrete evidence producer produced for this pair (Issue #336, E3 stage 2).
+
+    A record, not a decision input: the artifact the producer issued (its
+    digest binds the evidence record's ``record_digest`` when there is one) and
+    whether it carries an evidence record.  The conditional lane issues from the
+    producer's artifact only when the sealed stream holds this event for that
+    artifact digest.
+    """
+
+    producer_version: str
+    outcome: str
+    artifact_digest: str
+    evidence_record_digest: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        _require_exact_strings(self.producer_version, self.outcome, self.artifact_digest)
+        if self.outcome not in CONCRETE_EVIDENCE_EVENT_OUTCOMES:
+            raise ValueError("concrete evidence event outcome is not registered")
+        recorded = self.outcome == "EVIDENCE_RECORDED"
+        if recorded:
+            _require_exact_strings(self.evidence_record_digest)
+        elif self.evidence_record_digest is not None:
+            raise ValueError("a concrete evidence event without a record names no record digest")
+
+
 _EVENT_PAYLOAD_TYPES = MappingProxyType({
     EventType.CAUSE_OBSERVED: CauseObservedEventAuthority,
     EventType.REQUIREMENT_COMPLETED: RequirementCompletedEventAuthority,
@@ -449,6 +484,7 @@ _EVENT_PAYLOAD_TYPES = MappingProxyType({
     EventType.EQ_CLOSURE: DecisiveProofEventAuthority,
     EventType.COUNTEREXAMPLE: DecisiveProofEventAuthority,
     EventType.ERROR: ErrorEventAuthority,
+    EventType.CONCRETE_EVIDENCE_RECORDED: ConcreteEvidenceEventAuthority,
 })
 
 

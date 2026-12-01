@@ -45,6 +45,8 @@ What this evidence does and does not show is decided by the consumer
 
 from __future__ import annotations
 
+import sys
+
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -618,6 +620,18 @@ def scan_return_use(
     )
 
 
+def _scan_read_errors() -> tuple:
+    """The failures of reading the program: Python's, and Java's (JPype's ``JException``)
+    when a JVM is loaded.  JPype is looked up, never imported (a recorded program has no
+    JVM; the same rule as ``analysis.program_points.ghidra_read_errors``)."""
+    errors = (ArithmeticError, AttributeError, LookupError, TypeError, ValueError)
+    jpype = sys.modules.get("jpype")
+    java_exception = getattr(jpype, "JException", None) if jpype is not None else None
+    if isinstance(java_exception, type) and issubclass(java_exception, BaseException):
+        return errors + (java_exception,)
+    return errors
+
+
 def scan_return_use_or_failure(
     program: Any,
     entry_offset: int,
@@ -627,11 +641,9 @@ def scan_return_use_or_failure(
 ) -> ReturnUseEvidence:
     """``scan_return_use``, with a failure to read the program returned as a
     ``FAILED`` record (never raised: the consumer then does not use the evidence)."""
-    import jpype  # noqa: PLC0415
-
     try:
         return scan_return_use(program, entry_offset, register_names, should_stop=should_stop)
-    except (jpype.JException, ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as error:
+    except _scan_read_errors() as error:
         return ReturnUseEvidence("FAILED", tuple(sorted(register_names.items())),
                                  detail=f"{type(error).__name__}: {error}"[:200])
 

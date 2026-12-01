@@ -16,12 +16,15 @@ register images, each run's termination, hazards and observed value, and the
 comparison.  It is never a verdict: a confirmed difference is evidence for
 whoever owns the decision, and a witness that shows no difference shows
 nothing about equivalence.
+
+Inputs (Issue #336, E3 stage 2).  What is replayed is a sequence of **input
+candidates** (``concrete.input_candidate``): each names an argument vector under
+the plan, with its origin.  An SMT witness is one kind of candidate; the
+``*_witness*`` functions below are the SMT-witness entry kept for its callers.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -54,13 +57,17 @@ from scripts.function_tracer_pcode.concrete.observation import (
     return_location,
 )
 from scripts.function_tracer_pcode.concrete.recording import request_to_json, result_to_json
-from scripts.function_tracer_pcode.core.structural import exact_value_key
+from scripts.function_tracer_pcode.concrete.input_candidate import (
+    ArgumentVector,
+    FormulaAssignmentCandidate,
+    INPUT_CANDIDATE_TYPES,
+    InputOrigin,
+    assignment_digest,
+)
 from scripts.function_tracer_pcode.concrete.witness import (
     FormulaInput,
-    WitnessInput,
     WitnessRefusal,
     formula_surface,
-    witness_input,
 )
 
 REPLAY_SCHEMA = "concrete-witness-replay-v1"
@@ -139,18 +146,21 @@ class WitnessStatus(str, Enum):
 
 @dataclass(frozen=True)
 class WitnessRequests:
-    input: WitnessInput
+    input: ArgumentVector
     images: Tuple[Tuple[RegisterImage, ...], Tuple[RegisterImage, ...]]
     requests: Tuple[ExecutionRequest, ExecutionRequest]
 
 
-def witness_requests(
-    plan: ReplayPlan, witness: Mapping[str, object]
+def input_requests(
+    plan: ReplayPlan, candidate: Any
 ) -> Union[WitnessRequests, WitnessRefusal, InputSurfaceRefusal]:
-    named = witness_input(plan.correspondence, (plan.sides[0].inputs, plan.sides[1].inputs), witness)
-    if isinstance(named, WitnessRefusal):
-        return named
-    images = bind_arguments(named.correspondence, named.values)
+    """The two execution requests on the argument vector ``candidate`` names under ``plan``."""
+    if not isinstance(candidate, INPUT_CANDIDATE_TYPES):
+        raise TypeError("the replay runs input candidates (concrete.input_candidate)")
+    vector = candidate.argument_vector(plan.correspondence, (plan.sides[0].inputs, plan.sides[1].inputs))
+    if isinstance(vector, WitnessRefusal):
+        return vector
+    images = bind_arguments(vector.correspondence, vector.values)
     if isinstance(images, InputSurfaceRefusal):
         return images
     requests = []
@@ -158,7 +168,14 @@ def witness_requests(
         state = build_entry_state(item.abi, item.entry_address, images[side])
         observe = (plan.observation.locations[side].register,)
         requests.append(ExecutionRequest(item.entry_address, state, observe, plan.step_limit))
-    return WitnessRequests(named, (images[0], images[1]), (requests[0], requests[1]))
+    return WitnessRequests(vector, (images[0], images[1]), (requests[0], requests[1]))
+
+
+def witness_requests(
+    plan: ReplayPlan, witness: Mapping[str, object]
+) -> Union[WitnessRequests, WitnessRefusal, InputSurfaceRefusal]:
+    """``input_requests`` of an SMT witness."""
+    return input_requests(plan, FormulaAssignmentCandidate(InputOrigin.SMT_WITNESS, witness))
 
 
 @dataclass(frozen=True)
@@ -175,10 +192,13 @@ class WitnessReplay:
     results: Tuple[Optional[ExecutionResult], Optional[ExecutionResult]] = (None, None)
     observed_values: Tuple[Optional[int], Optional[int]] = (None, None)
     seconds: float = 0.0
+    #: where the input came from (``concrete.input_candidate.InputOrigin``)
+    origin: InputOrigin = InputOrigin.SMT_WITNESS
 
     def to_json(self) -> Dict[str, Any]:
         return {
             "schema": REPLAY_SCHEMA,
+            "origin": self.origin.value,
             "status": self.status.value,
             "reason": self.reason,
             "witness_digest": self.witness_digest,
@@ -192,8 +212,7 @@ class WitnessReplay:
 
 
 def witness_digest(witness: Mapping[str, object]) -> str:
-    canonical = json.dumps(sorted((str(k), repr(v)) for k, v in witness.items()), separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return assignment_digest(witness)
 
 
 def _no_evidence_reason(outcome: ConcreteNoEvidence) -> str:
@@ -209,17 +228,18 @@ def _no_evidence_reason(outcome: ConcreteNoEvidence) -> str:
     return ":".join(parts)
 
 
-def judge_witness(
+def judge_input(
     plan: ReplayPlan,
-    witness: Mapping[str, object],
+    candidate: Any,
     run: Callable[[int, ExecutionRequest], ExecutionResult],
     clock: Callable[[], float] = lambda: 0.0,
 ) -> WitnessReplay:
-    """Replay one witness; ``run(side, request)`` executes on that side's binary."""
-    digest = witness_digest(witness)
-    prepared = witness_requests(plan, witness)
+    """Replay one input candidate; ``run(side, request)`` executes on that side's binary."""
+    digest = candidate.identity
+    origin = candidate.origin
+    prepared = input_requests(plan, candidate)
     if not isinstance(prepared, WitnessRequests):
-        return WitnessReplay(WitnessStatus.INPUT_REFUSED, prepared.value, digest)
+        return WitnessReplay(WitnessStatus.INPUT_REFUSED, prepared.value, digest, origin=origin)
     started = clock()
     results = (run(0, prepared.requests[0]), run(1, prepared.requests[1]))
     elapsed = clock() - started
@@ -237,15 +257,26 @@ def judge_witness(
         results=results,
         observed_values=observed,
         seconds=elapsed,
+        origin=origin,
     )
     if isinstance(outcome, ConcreteDifference):
         return WitnessReplay(WitnessStatus.CONFIRMED, plan.observation.arg_class.value, **common)
     return WitnessReplay(WitnessStatus.NO_EVIDENCE, _no_evidence_reason(outcome), **common)
 
 
-def replay_witnesses(
+def judge_witness(
     plan: ReplayPlan,
-    witnesses: Iterable[Mapping[str, object]],
+    witness: Mapping[str, object],
+    run: Callable[[int, ExecutionRequest], ExecutionResult],
+    clock: Callable[[], float] = lambda: 0.0,
+) -> WitnessReplay:
+    """``judge_input`` of an SMT witness."""
+    return judge_input(plan, FormulaAssignmentCandidate(InputOrigin.SMT_WITNESS, witness), run, clock)
+
+
+def replay_inputs(
+    plan: ReplayPlan,
+    candidates: Iterable[Any],
     executors: Tuple[ConcreteExecutor, ConcreteExecutor],
     *,
     stop_at_first_confirmation: bool = True,
@@ -253,8 +284,8 @@ def replay_witnesses(
     clock: Callable[[], float] = lambda: 0.0,
     time_left: Callable[[], Optional[float]] = lambda: None,
 ) -> Tuple[WitnessReplay, ...]:
-    """Replay distinct witnesses in order until one is confirmed (by default)
-    or ``may_continue`` says the budget is spent.
+    """Replay distinct input candidates in order until one is confirmed (by
+    default) or ``may_continue`` says the budget is spent.
 
     ``time_left()`` is the budget left (``None``: unbounded); each run gets it
     as its time limit, so no run outlasts the budget."""
@@ -267,17 +298,29 @@ def replay_witnesses(
 
     replays: List[WitnessReplay] = []
     seen = set()
-    for witness in witnesses:
-        # identity by exact comparison of the assignment (``core.structural``),
-        # never by its digest
-        identity = exact_value_key(tuple(sorted((str(name), value) for name, value in witness.items())))
+    for candidate in candidates:
+        # identity by exact comparison of the input (``core.structural``), never by its digest
+        identity = candidate.dedupe_key()
         if identity in seen:
             continue
         seen.add(identity)
         if not may_continue():
             break
-        replay = judge_witness(plan, witness, run, clock)
+        replay = judge_input(plan, candidate, run, clock)
         replays.append(replay)
         if stop_at_first_confirmation and replay.status is WitnessStatus.CONFIRMED:
             break
     return tuple(replays)
+
+
+def replay_witnesses(
+    plan: ReplayPlan,
+    witnesses: Iterable[Mapping[str, object]],
+    executors: Tuple[ConcreteExecutor, ConcreteExecutor],
+    **options: Any,
+) -> Tuple[WitnessReplay, ...]:
+    """``replay_inputs`` of SMT witnesses."""
+    return replay_inputs(
+        plan, (FormulaAssignmentCandidate(InputOrigin.SMT_WITNESS, witness) for witness in witnesses),
+        executors, **options,
+    )

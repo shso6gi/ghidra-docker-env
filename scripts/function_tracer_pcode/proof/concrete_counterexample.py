@@ -89,6 +89,11 @@ from scripts.function_tracer_pcode.concrete.input_validity import (
 )
 from scripts.function_tracer_pcode.concrete.observation_claim import OBSERVATION_CLAIM_VERSION
 from scripts.function_tracer_pcode.concrete.recording import request_to_json, result_to_json
+from scripts.function_tracer_pcode.concrete.input_candidate import (
+    INPUT_CANDIDATE_TYPES,
+    INPUT_CANDIDATE_VERSION,
+    smt_witness_candidates,
+)
 from scripts.function_tracer_pcode.concrete.replay import (
     PlanRefusal,
     ReplayPlan,
@@ -96,7 +101,7 @@ from scripts.function_tracer_pcode.concrete.replay import (
     WitnessReplay,
     WitnessStatus,
     plan_replay,
-    replay_witnesses,
+    replay_inputs,
 )
 from scripts.function_tracer_pcode.concrete.storage import StorageLocation
 from scripts.function_tracer_pcode.concrete.ub_monitor import (
@@ -123,7 +128,7 @@ from scripts.function_tracer_pcode.proof.assumptions import (
     normalize_assumption_premises,
 )
 
-CONCRETE_PROOF_ADAPTER_VERSION = "concrete-counterexample-proof-v4"
+CONCRETE_PROOF_ADAPTER_VERSION = "concrete-counterexample-proof-v5"
 
 #: authority 側 ``ConditionalDecisiveProofKind`` と同じ名前（import はしない）。
 CONDITIONAL_CONCRETE_COUNTEREXAMPLE = "CONDITIONAL_CONCRETE_COUNTEREXAMPLE"
@@ -587,6 +592,9 @@ class ConcreteCounterexampleArtifact:
     non_decisive_reasons: Tuple[str, ...]
     evidence: Optional[ConcreteDisequivalenceEvidence]
     artifact_digest: str
+    #: the input candidates' provenance, in order (Issue #336 stage 2: origin, identity,
+    #: the supplier's verified source); bound by the artifact digest, never relied on
+    inputs: Tuple[Mapping[str, Any], ...] = ()
     # -- diagnostics (not bound)
     replays: Tuple[Mapping[str, Any], ...] = ()
     confirmed: Optional[int] = None
@@ -608,6 +616,7 @@ class ConcreteCounterexampleArtifact:
         object.__setattr__(self, "replays", tuple(fields["replays"]))
         object.__setattr__(self, "programs", tuple(fields["programs"]))
         object.__setattr__(self, "non_decisive_reasons", tuple(fields["non_decisive_reasons"]))
+        object.__setattr__(self, "inputs", tuple(fields.get("inputs") or ()))
         object.__setattr__(self, "diagnostics", dict(diagnostics or {}))
 
     @property
@@ -631,6 +640,7 @@ class ConcreteCounterexampleArtifact:
             "assumption_set": [premise.premise_key() for premise in self.assumption_set],
             "plan": self.plan,
             "witness_count": self.witness_count,
+            "inputs": [dict(item) for item in self.inputs],
             "programs": list(self.programs),
             "non_decisive_reasons": list(self.non_decisive_reasons),
             "evidence_record_digest": None if self.evidence is None else self.evidence.record_digest,
@@ -713,6 +723,7 @@ class ConcreteCounterexampleArtifact:
         fields.setdefault("evidence", None)
         fields.setdefault("observation", None)
         fields.setdefault("input_monitor", None)
+        fields.setdefault("inputs", ())
         draft = cls(_factory_token=_CONCRETE_ARTIFACT_FACTORY_TOKEN, artifact_digest="", **fields)
         artifact = cls(
             _factory_token=_CONCRETE_ARTIFACT_FACTORY_TOKEN,
@@ -811,25 +822,40 @@ def _side_core(subject: "ConcreteSubject") -> Mapping[str, Any]:
 def run_concrete_counterexample_proof(
     witnesses: Iterable[Mapping[str, object]],
     subjects: Optional[Tuple[Any, Any]],
+    **options: Any,
+) -> ConcreteCounterexampleArtifact:
+    """``produce_concrete_evidence`` on SMT witnesses (their origin is ``SMT_WITNESS``)."""
+    return produce_concrete_evidence(smt_witness_candidates(tuple(witnesses)), subjects, **options)
+
+
+def produce_concrete_evidence(
+    candidates: Iterable[Any],
+    subjects: Optional[Tuple[Any, Any]],
     *,
     budget_seconds: float,
     step_limit: int,
     clock: Callable[[], float] = time.monotonic,
     result_occurrence_id: Optional[str] = None,
 ) -> ConcreteCounterexampleArtifact:
-    """Replay ``witnesses`` on both sides within ``budget_seconds`` (no witness
-    starts after it, and every run's time limit is what is left of it).
+    """Run both sides on the input candidates within ``budget_seconds`` (no
+    candidate starts after it, and every run's time limit is what is left of it).
 
+    The producer's entry (Issue #336, E3 stage 2): a sequence of argument vectors
+    with their origin (``concrete.input_candidate``), whatever supplies them.
     ``subjects`` holds, per side, a ``ConcreteSubject`` or the reason the side
     was refused (a string, recorded in the artifact's ``plan``).  A confirmed
     difference is re-run once (Issue #336) and recorded as a
     ``ConcreteDisequivalenceEvidence`` bound to ``result_occurrence_id``."""
-    witnesses = tuple(witnesses)[:MAX_WITNESSES]
+    candidates = tuple(candidates)[:MAX_WITNESSES]
+    if any(not isinstance(candidate, INPUT_CANDIDATE_TYPES) for candidate in candidates):
+        raise TypeError("the concrete producer takes input candidates (concrete.input_candidate)")
+    inputs = tuple(candidate.provenance() for candidate in candidates)
+    witnesses = candidates
     if not witnesses:
         return ConcreteCounterexampleArtifact._create(non_decisive_reasons=(CONCRETE_NO_WITNESS,))
     if subjects is None:
         return ConcreteCounterexampleArtifact._create(
-            witness_count=len(witnesses), non_decisive_reasons=(CONCRETE_EXECUTOR_UNAVAILABLE,)
+            witness_count=len(witnesses), inputs=inputs, non_decisive_reasons=(CONCRETE_EXECUTOR_UNAVAILABLE,)
         )
     refused = [
         f"side{side}:{subject if isinstance(subject, str) else 'UNAVAILABLE'}"
@@ -838,7 +864,7 @@ def run_concrete_counterexample_proof(
     if refused:
         return ConcreteCounterexampleArtifact._create(
             plan="SIDE_REFUSED:" + ";".join(refused),
-            witness_count=len(witnesses), non_decisive_reasons=(CONCRETE_SIDE_UNAVAILABLE,)
+            witness_count=len(witnesses), inputs=inputs, non_decisive_reasons=(CONCRETE_SIDE_UNAVAILABLE,)
         )
     programs = tuple(dict(subject.facts) for subject in subjects)
     sides = []
@@ -854,7 +880,7 @@ def run_concrete_counterexample_proof(
     plan = plan_replay(sides[0], sides[1], step_limit)
     if isinstance(plan, PlanRefusal):
         return ConcreteCounterexampleArtifact._create(
-            plan=plan.describe(), witness_count=len(witnesses), programs=programs,
+            plan=plan.describe(), witness_count=len(witnesses), inputs=inputs, programs=programs,
             non_decisive_reasons=(CONCRETE_PLAN_REFUSED,),
         )
     started = clock()
@@ -869,7 +895,7 @@ def run_concrete_counterexample_proof(
     def time_left() -> float:
         return budget_seconds - (clock() - started)
 
-    replays: Tuple[WitnessReplay, ...] = replay_witnesses(
+    replays: Tuple[WitnessReplay, ...] = replay_inputs(
         plan, witnesses, (subjects[0].executor, subjects[1].executor),
         may_continue=may_continue, clock=clock,
         # every run gets what is left: the replay never outlasts its budget
@@ -881,7 +907,7 @@ def run_concrete_counterexample_proof(
     )
     diagnostics: dict = {"seconds": round(clock() - started, 4), "replayed": len(replays),
                          "budget_seconds": round(float(budget_seconds), 4)}
-    common = dict(plan="OK", witness_count=len(witnesses), replays=records, programs=programs)
+    common = dict(plan="OK", witness_count=len(witnesses), inputs=inputs, replays=records, programs=programs)
     if confirmed is None:
         reasons = [CONCRETE_NOT_CONFIRMED]
         if spent["exhausted"]:
@@ -935,11 +961,12 @@ def run_concrete_counterexample_proof(
             "ub_monitor_table": UB_MONITOR_TABLE_VERSION,
             "observation_claim": OBSERVATION_CLAIM_VERSION,
             "input_validity": INPUT_VALIDITY_VERSION,
+            "input_candidate": INPUT_CANDIDATE_VERSION,
         },
         "sides": [_side_core(subject) for subject in subjects],
         "difference": {
             "input": {
-                "origin": "smt_witness",
+                "origin": replay.origin.value,
                 "witness_digest": replay.witness_digest,
                 "values": list(replay.values),
                 "images": [[[r, v] for r, v in side] for side in replay.images],

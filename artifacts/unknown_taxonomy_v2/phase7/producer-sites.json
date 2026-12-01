@@ -1,5 +1,5 @@
 {
-  "manifest_digest": "5c2093124860779a885030cffa4c652d0115c8c0f79e41edd784fda30b033801",
+  "manifest_digest": "02614bda91b8c1f2a9b9ae3687770ab93e5eb6afcf7d567141dd6baade3b9418",
   "manifest_kind": "unknown-taxonomy-v2-phase7-producer-sites-v2",
   "site_count": 34,
   "sites": [
@@ -247,10 +247,10 @@
           "slot_semantics": "ALTERNATIVE_REASON_CHOICE"
         }
       ],
-      "line": 1828,
+      "line": 1927,
       "path": "scripts/function_tracer_pcode/authority/lifecycle/pilot.py",
       "producer_site_manifest_id": "comparison-inconclusive-terminal",
-      "source_sha256": "f1ed28f5e1a95a79951c0f82901ade31d1293417693a31484a5535b24b28028f"
+      "source_sha256": "aca14477ad73503d3cc1cdb1b069fc6837299b451d07ba291f96ef140ec9213e"
     },
     {
       "allowed_dispositions": [

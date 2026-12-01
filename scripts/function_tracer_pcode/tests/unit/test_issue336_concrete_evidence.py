@@ -307,14 +307,19 @@ def test_the_authority_refuses_a_non_issuable_concrete_artifact():
 def _lane(result, projection, left, right, **subject_kw):
     from scripts.function_tracer_pcode.core.deadline import DeadlinePolicy, deadline_scope
 
+    from scripts.function_tracer_pcode.tests.unit._concrete_producer_harness import producer_then_lane
+
     with deadline_scope(DeadlinePolicy(600.0)):
-        return run_production_conditional_lane(
-            result, projection=projection, analyses=(_analysis(), _analysis(0x2000)),
+        # Issue #336 stage 2: R before the decision, then the lane from R's record
+        diagnostics, _record = producer_then_lane(
+            result, projection,
+            subjects_factory=lambda a1, a2, observation_inputs=None: _subjects(left, right, analyses=(a1, a2),
+                                                                               **subject_kw),
+            analyses=(_analysis(), _analysis(0x2000)), lane=run_production_conditional_lane,
+            options=SimpleNamespace(budget_seconds=30.0, step_limit=1000),
             observation_policy=NO_OBSERVATION, solver_runner=_Solver(True),
-            concrete_subjects=lambda a1, a2, observation_inputs=None: _subjects(left, right, analyses=(a1, a2),
-                                                                                **subject_kw),
-            concrete_options=SimpleNamespace(budget_seconds=30.0, step_limit=1000),
         )
+        return diagnostics
 
 
 @pytest.mark.wall_clock
@@ -523,13 +528,16 @@ def test_the_lanes_record_does_not_move_with_the_pairs_symbolic_blockers(causes)
         projection, result = _sat_pair(*causes)
         from scripts.function_tracer_pcode.core.deadline import DeadlinePolicy, deadline_scope
 
+        from scripts.function_tracer_pcode.tests.unit._concrete_producer_harness import producer_then_lane
+
         with deadline_scope(DeadlinePolicy(600.0)):
-            run_production_conditional_lane(
-                result, projection=projection, analyses=(_analysis(), _analysis(0x2000)),
-                observation_policy=NO_OBSERVATION, solver_runner=_Solver(solver),
-                concrete_subjects=lambda a1, a2, observation_inputs=None: _subjects(
+            producer_then_lane(
+                result, projection,
+                subjects_factory=lambda a1, a2, observation_inputs=None: _subjects(
                     Fixed(_clean(13)), Fixed(_clean(14)), analyses=(a1, a2)),
-                concrete_options=SimpleNamespace(budget_seconds=30.0, step_limit=1000),
+                analyses=(_analysis(), _analysis(0x2000)), lane=run_production_conditional_lane,
+                options=SimpleNamespace(budget_seconds=30.0, step_limit=1000),
+                observation_policy=NO_OBSERVATION, solver_runner=_Solver(solver),
             )
         records.append(result)
     reference = _decisive()

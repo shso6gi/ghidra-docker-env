@@ -160,6 +160,8 @@ class PairFacts:
     #: Issue #336: the issued evidence record (the result's column), when there is one
     concrete_evidence_column: Optional[Mapping[str, Any]] = None
     concrete_digest_ok: Optional[bool] = None
+    #: Issue #336 (E3 stage 2): the concrete evidence producer's record (R before the decision)
+    producer: Optional[Mapping[str, Any]] = None
     blocking_reasons: Tuple[str, ...] = ()
     ground_truth: Optional[str] = None
 
@@ -284,6 +286,9 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     diagnostics = diagnostics if isinstance(diagnostics, Mapping) else {}
     setting = diagnostics.get("concrete_execution_setting")
     facts.setting = setting if isinstance(setting, Mapping) else None
+    producer = diagnostics.get("concrete_producer")
+    if isinstance(producer, Mapping):
+        facts.producer = producer
     lane = diagnostics.get("conditional_lane")
     if isinstance(lane, Mapping):
         facts.lane = _text(lane.get("conditional_lane"))
@@ -565,6 +570,14 @@ def pair_funnel_class(facts: PairFacts) -> Tuple[str, str]:
         return "not_eligible", f"main {facts.outcome}"
     if not facts.payload_read:
         return "no_result_payload", ""
+    producer = facts.producer
+    if producer is not None:
+        # Issue #336 (E3 stage 2): R runs before the decision and records why it did not run
+        activation = _text(producer.get("activation"))
+        if activation and activation != "run":
+            return "producer_not_run", activation
+        if producer.get("artifact_digest") is None and producer.get("stop"):
+            return "producer_stopped", _text(producer.get("stop")) or ""
     if facts.lane_skipped:
         return "lane_not_run", facts.lane_skipped
     if facts.lane is None:

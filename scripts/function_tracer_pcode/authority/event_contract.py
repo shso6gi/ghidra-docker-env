@@ -354,6 +354,36 @@ class EventContractLedger:
             kind == _CONTRACT,
         )
 
+    def admits_records(self, intents: Sequence[Any]) -> bool:
+        """`admit` would admit these **record** events (no cause occurrence) without exceeding.
+
+        A dry check: it records nothing, raises nothing and changes no count.  It is
+        the same ordinary-transaction arithmetic as `admit` (event count, the
+        per-event and stream payload units), for producers whose events must never
+        truncate the stream (Issue #336, E3 stage 2: the concrete evidence producer
+        runs before the decision; a refusal there would make the pair a contract
+        limitation).  An intent that carries a cause occurrence is not a record: the
+        answer is ``False``.
+        """
+
+        intents = tuple(intents)
+        if not intents or self.exceeded is not None:
+            return False
+        if any(_occurrence_of(intent) is not None for intent in intents):
+            return False
+        contract = self.contract
+        if self.events + len(intents) > contract.ordinary_events:
+            return False
+        unit_limit = contract.ordinary_stream_payload_units
+        units = self.payload_units
+        for intent in intents:
+            per_event = min(contract.max_event_payload_units, unit_limit - units)
+            measured = _payload_units(intent, per_event) if per_event >= 0 else None
+            if measured is None:
+                return False
+            units += measured
+        return True
+
     def _state(self) -> tuple:
         return (
             self.events, self.ordinary_occurrences, self.limitation_occurrences,

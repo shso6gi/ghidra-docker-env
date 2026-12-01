@@ -846,6 +846,12 @@ class _ResultDiagnosticsView:
         concrete_setting = _base_value(base, "concrete_execution_setting", None, falsy=True)
         if concrete_setting is not None:
             yield "concrete_execution_setting", concrete_setting
+        # Issue #336 (E3 stage 2): the concrete evidence producer's record (R ran before the
+        # decision, or why it did not).  Only when concrete execution was configured.  判定には
+        # 効かない観測。
+        concrete_producer = _base_value(base, "concrete_producer", None, falsy=True)
+        if concrete_producer is not None:
+            yield "concrete_producer", concrete_producer
         yield "pairs", _or_default(live_values.attribute(result, "pairwise_stats"), caches_empty)
         yield "solver_invocations", self._timing("solver_invocations")
         yield "stage_path", _or_default(live_values.attribute(result, "stage_path", ()), ())

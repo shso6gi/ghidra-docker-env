@@ -618,22 +618,6 @@ def _stopped_lane_diagnostic(exc: BaseException, *, swallowed: bool) -> Mapping[
     }
 
 
-def _concrete_lane_budget(budget_seconds: float) -> Optional[float]:
-    """具体実行に使ってよい秒数: 設定の予算と pair の解析期限の残りの小さい方。
-
-    解析期限が無い（runner の ``ANALYSIS_TIMEOUT=0``、CLI で ``--analysis-timeout`` を
-    渡さない）なら ``None``: 具体実行は期限の中でだけ走る。期限の外で走ると、確定済みの
-    判定の後に process の期限（supervisor の TIMEOUT）へ近づく時間を足すことになる。
-    """
-
-    from scripts.function_tracer_pcode.core.deadline import active_deadline
-
-    deadline = active_deadline()
-    if deadline is None:
-        return None
-    return min(float(budget_seconds), deadline.remaining_seconds())
-
-
 def return_width_parity_inputs(projection: Any, result: Any) -> Mapping[str, Any]:
     """The SMT_PARITY inputs of the concrete observation (Issue #327), plain data.
 
@@ -716,44 +700,6 @@ def _return_width_target(target: Any) -> Tuple[Optional[int], Tuple[int, ...]]:
         return None, ()
 
 
-def _run_concrete_proof(
-    result: Any, analyses: Tuple[Any, Any], concrete_subjects: Any, options: Any, projection: Any = None,
-) -> Any:
-    """solver の witness を両 binary で再生した proof artifact（Issue #18 C2）。差を確定したら、
-    その証拠レコードは projection の pair occurrence に結び付く（Issue #336）。依存した事実の閉包は
-    レコードが持つ（``artifact.reliance``）。"""
-
-    from scripts.function_tracer_pcode.proof.concrete_counterexample import (
-        CONCRETE_BUDGET_EXHAUSTED,
-        CONCRETE_NO_DEADLINE,
-        ConcreteCounterexampleArtifact,
-        run_concrete_counterexample_proof,
-        solver_witnesses,
-    )
-
-    witnesses = solver_witnesses(result)
-    budget = _concrete_lane_budget(getattr(options, "budget_seconds", 0.0))
-    if witnesses and budget is None:
-        return ConcreteCounterexampleArtifact._create(
-            witness_count=len(witnesses), non_decisive_reasons=(CONCRETE_NO_DEADLINE,)
-        )
-    if witnesses and budget <= 0:
-        return ConcreteCounterexampleArtifact._create(
-            witness_count=len(witnesses), non_decisive_reasons=(CONCRETE_BUDGET_EXHAUSTED,)
-        )
-    subjects = (
-        concrete_subjects(*analyses, observation_inputs=return_width_parity_inputs(projection, result))
-        if witnesses else None
-    )
-    # Issue #325: the proof reads the analyses only through the subjects' fact
-    # handles; what it relied on is their closure, recorded in the evidence (#336).
-    return run_concrete_counterexample_proof(
-        witnesses, subjects,
-        budget_seconds=budget, step_limit=int(getattr(options, "step_limit", 0)),
-        result_occurrence_id=getattr(projection, "result_occurrence_id", None),
-    )
-
-
 #: Where an issued concrete evidence record is written (Issue #336): the result's
 #: column, not the diagnostics (which may be truncated).
 CONCRETE_EVIDENCE_COLUMN = "conditional_concrete_evidence"
@@ -789,18 +735,25 @@ def run_production_conditional_lane(
     timeout: Optional[float] = None,
     debug: bool = False,
     input_correspondence_factory: Optional[Any] = None,
-    concrete_subjects: Optional[Any] = None,
-    concrete_options: Any = None,
+    concrete_record: Any = None,
+    sealed_stream: Any = None,
+    external_lane: bool = True,
 ) -> Optional[Mapping[str, Any]]:
     """production の conditional lane。``result`` の conditional 列だけを触る。
 
     conditional 列を付けたときはその診断を返し、起動しなかった / 付けなかった
     ときは ``None`` を返す。例外は投げない（無条件の判定を絶対に壊さない）。
 
-    ``concrete_subjects(analysis1, analysis2)`` と ``concrete_options`` があれば（CLI が
-    具体実行を有効にした checker）、solver の witness の具体実行（Issue #18 C2）も行い、
-    その記録を診断の ``concrete_replay`` に残す。差を確定したら conditional 列の
-    ``CONDITIONAL_CONCRETE_COUNTEREXAMPLE`` になる。
+    具体実行（Issue #18 C2）はここでは **走らせない**（Issue #336 第 2 段）。判定の前に
+    concrete evidence producer（``authority.decision.concrete_producer``）が走らせ、その記録
+    ``concrete_record`` を渡す。その artifact は、封印した stream（``sealed_stream``）に
+    同じ artifact digest の ``CONCRETE_EVIDENCE_RECORDED`` が 1 つあるときだけ使う（無ければ
+    診断に残して使わない: fail closed）。差を確定していれば conditional 列の
+    ``CONDITIONAL_CONCRETE_COUNTEREXAMPLE`` になり得る（発行条件は concrete domain が決める）。
+
+    ``external_lane`` が偽なら外部 callee の lane（Issue #20、新しい意味解析）を走らせない:
+    安全な counterexample を commit 済みの pair（#130 A-5）。具体実行の証拠の発行だけを行う
+    （D3: 既にある証拠の検証）。
     """
 
     from scripts.function_tracer_pcode.authority.decision.production_cutover import (
@@ -811,6 +764,10 @@ def run_production_conditional_lane(
         run_conditional_proof,
     )
 
+    from scripts.function_tracer_pcode.authority.decision.concrete_producer import (
+        concrete_record_in_stream,
+    )
+
     decision = getattr(result, "decision_receipt", None)
     if not conditional_lane_is_eligible(decision):
         return None
@@ -818,7 +775,15 @@ def run_production_conditional_lane(
         # base pair か、その最終 relation（Issue #167）が結び付いていない（fail closed）。
         return None
     analysis1, analysis2 = analyses
-    concrete_enabled = concrete_subjects is not None and concrete_options is not None
+    concrete = getattr(concrete_record, "artifact", None)
+    concrete_unbound = concrete is not None and not concrete_record_in_stream(sealed_stream, concrete)
+    if concrete_unbound:
+        # the producer's record is not in this pair's sealed stream: never issue from it
+        concrete = None
+    if not external_lane and concrete is None:
+        return None if not concrete_unbound else {
+            "conditional_lane": "not_constructed", "concrete_not_in_stream": True,
+        }
 
     try:
         with post_decision_failure_scope() as lane_ledger:
@@ -830,11 +795,7 @@ def run_production_conditional_lane(
                 solver_runner=solver_runner,
                 timeout=timeout,
                 debug=debug,
-            )
-            concrete = (
-                _run_concrete_proof(result, (analysis1, analysis2), concrete_subjects, concrete_options, projection)
-                if concrete_enabled else None
-            )
+            ) if external_lane else None
             stopped = lane_ledger.pending_failure()
         if stopped is not None:
             # 計算の途中で限界 / 内部バグが記録され、どこかで握り潰された。結果は
@@ -852,8 +813,33 @@ def run_production_conditional_lane(
         extra = {} if concrete is None else {
             "concrete_replay": _concrete_diagnostic(concrete, issuance, issued=concrete_decisive),
         }
+        if concrete_unbound:
+            extra["concrete_not_in_stream"] = True
         if concrete is not None and concrete.decisive:
             extra["concrete_proof_kind"] = concrete.proof_kind
+        if artifact is None:
+            # the external-callee lane did not run (a committed pair): concrete evidence only
+            if not concrete_decisive:
+                return {"conditional_lane": "non_decisive", "external_lane": "not_run", **extra}
+            finalization = issue_conditional_decision_with_scope(
+                unconditional_decision=decision, projection=projection,
+                artifact=None, result=result, concrete_artifact=concrete,
+            )
+            receipt = finalization.receipt
+            attach_conditional_decision(
+                result, receipt, finalization.obligation_scope, concrete_evidence=concrete.evidence,
+            )
+            return {
+                "conditional_lane": "issued",
+                "external_lane": "not_run",
+                "conditional_outcome": receipt.conditional_outcome.value,
+                "proof_kind": None,
+                "assumption_count": len(receipt.assumption_set),
+                "discharged_cause_count": len(concrete_discharged_causes(projection, artifact=concrete)),
+                "non_decisive_reasons": [],
+                "diagnostics": {},
+                **extra,
+            }
         external_decisive = bool(artifact.assumption_set) and artifact.decisive
         if not artifact.assumption_set and not concrete_decisive:
             # view が立たなかった。conditional 列は作らない（fail closed）。
