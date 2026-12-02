@@ -38,6 +38,7 @@ from scripts.function_tracer_pcode.authority.lifecycle.stream import (
     CauseObservedEventAuthority,
     DecisiveProofEventAuthority,
     ErrorEventAuthority,
+    EventIntent,
     EventType,
     EventRecorder,
     GenericReceiptBoundSolverExecutionEventAuthority,
@@ -106,6 +107,8 @@ PILOT_EVENT_TYPES = frozenset({
     EventType.EQ_CLOSURE,
     EventType.COUNTEREXAMPLE,
     EventType.ERROR,
+    # Issue #336 (E3 stage 2): the concrete evidence producer's record (no decision effect)
+    EventType.CONCRETE_EVIDENCE_RECORDED,
 })
 
 RESULT_ENTRY_OCCURRENCE_NONCE_ENV = (
@@ -1272,6 +1275,102 @@ class ProductionDualWritePilotSession:
         else:
             self._rollback_unclaimed_phase7_transaction(signal)
 
+    def execution_evidence_rebinding_refusal(
+        self,
+        selection_stream: SealedEventStream,
+        selection_projection: Any,
+        final_stream: SealedEventStream,
+        final_reduction: ShadowReductionResult,
+    ) -> Optional[str]:
+        """Why the solver execution evidence cannot move onto ``final_stream`` (``None``: it can).
+
+        The one rule (Issue #336, E3 stage 2), checked by ``PreSealContext.emit_records``
+        on the candidate stream *before* a record is published (a refusal publishes
+        nothing) and again by ``rebind_execution_evidence`` on the sealed stream.
+        """
+        if final_reduction.snapshot.event_stream_authority_digest != (
+            final_stream.envelope.authority_chain_digest
+        ):
+            return "the final reduction is not the replay of the sealed stream"
+        final = final_reduction.projection
+        prefix = tuple(sorted(selection_stream.events, key=lambda item: item.header.sequence_number))
+        events = tuple(sorted(final_stream.events, key=lambda item: item.header.sequence_number))
+        # exact comparison of the recorded events (not of their digests)
+        if events[:len(prefix)] != prefix:
+            return "the sealed stream does not extend the terminal selection stream"
+        if any(
+            event.header.event_type is not EventType.CONCRETE_EVIDENCE_RECORDED
+            for event in events[len(prefix):]
+        ):
+            return "only record events may follow the terminal selection"
+        for name in (
+            "result_occurrence_id",
+            "c_active_base_digest",
+            "q_open_base_digest",
+            "blocker_eligibility_base_digest",
+            "semantic_cause_projection_digest",
+            "satisfaction_projection_digest",
+        ):
+            if getattr(final, name) != getattr(selection_projection, name):
+                return f"record events changed the lifecycle projection ({name})"
+        for _registry, bundle in self.execution_authority_evidence_bundles:
+            if bundle.final_lifecycle_projection_digest != (
+                selection_projection.lifecycle_projection_digest
+            ):
+                return "solver evidence was not sealed on the terminal selection stream"
+        return None
+
+    def rebind_execution_evidence(
+        self,
+        selection_stream: SealedEventStream,
+        selection_projection: Any,
+        final_stream: SealedEventStream,
+        final_reduction: ShadowReductionResult,
+    ) -> None:
+        """Bind the solver execution evidence to the final stream (Issue #336, E3 stage 2).
+
+        The domains seal their ``SolverExecutionEvidenceBundle`` at the terminal
+        timeout selection, with the lifecycle projection of ``selection_stream``
+        as the final one.  Record events a pre-seal producer published afterwards
+        (``PreSealContext.emit_records``) extend the stream; this rebinds every
+        bundle to ``final_reduction`` (the replay of ``final_stream``, the sealed
+        stream) when, and only when,
+
+        * the sealed stream is ``selection_stream`` followed by record events only,
+        * every bundle was sealed with ``selection_projection`` as its final one, and
+        * no decision row of the projection changed (active causes, open
+          requirements, blocker eligibility, semantic causes, satisfaction).
+
+        ``PreSealContext.emit_records`` checks the same rule on the candidate stream
+        before publishing, and refuses the publication when it fails, so a producer's
+        record never makes this raise.  Anything else raises (an invariant of the
+        authority broke after the publication): the evidence is never moved onto a
+        stream whose decision differs from the one its history was selected on.
+        """
+        refusal = self.execution_evidence_rebinding_refusal(
+            selection_stream, selection_projection, final_stream, final_reduction
+        )
+        if refusal is not None:
+            raise ValueError(refusal)
+        final = final_reduction.projection
+        rebound = []
+        replaced: Dict[int, Any] = {}
+        for registry, bundle in self.execution_authority_evidence_bundles:
+            new = bundle.rebound_to_final_projection(
+                registry, final.lifecycle_projection_digest
+            )
+            replaced[id(bundle)] = new
+            rebound.append((registry, new))
+        self.execution_authority_evidence_bundles[:] = rebound
+        # the domains also keep their bundle in their signal state: no stale copy stays
+        for key, value in tuple(self.domain_signal_state.items()):
+            if id(value) in replaced:
+                self.domain_signal_state[key] = replaced[id(value)]
+            elif isinstance(value, dict):
+                for inner, item in tuple(value.items()):
+                    if id(item) in replaced:
+                        value[inner] = replaced[id(item)]
+
     def terminalize(self, event_sequence_number: int, proof_requirement_id: str) -> None:
         if self.closed:
             raise ValueError("production dual-write pilot session is closed")
@@ -1620,6 +1719,124 @@ class ProductionDualWriteEvidence:
         }
 
 
+class PreSealContext:
+    """What a pre-seal producer may see and do inside ``finish`` (Issue #336, E3 stage 2).
+
+    ``finish`` calls the producer once, after the stream is complete (deferred
+    SAT-safety observations, the comparison closure, pending EQ authorities, the
+    terminal timeout selection) and before Phase 7 finalization, the seal and the
+    decision.  The producer may
+
+    * read the **provisional decision** (``provisional()``): the candidate decision
+      and the lifecycle projection of the stream as it is now.  It is the decision
+      ``finish`` will make, because nothing the producer may publish has a decision
+      effect (``EventType.CONCRETE_EVIDENCE_RECORDED`` is a record: the reducer and
+      the candidate decision never read it);
+    * publish **record** events (``emit_records``): only when the event contract
+      admits them without a refusal (a refusal would truncate the stream and make
+      the pair a contract limitation), and only when the solver execution evidence
+      can move onto the stream they make (``execution_evidence_rebinding_refusal``,
+      checked on the candidate stream before anything is appended), as one atomic
+      transaction.  A failed or refused publication leaves no event and no producer
+      failure: the producer's record is then simply absent from the stream, and
+      nothing after it (the rebinding, the seal, the decision) can fail because of it.
+
+    Nothing else of the session is exposed.  The producer never changes the
+    result, the ledger of the pair or the decision.
+    """
+
+    __slots__ = (
+        "_session", "_legacy_outcome", "_prefix_stream", "_provisional", "emitted", "emission_failure",
+        "final_reduction",
+    )
+
+    def __init__(self, session: Any, legacy_outcome: Outcome, prefix_stream: Any) -> None:
+        self._session = session
+        self._legacy_outcome = legacy_outcome
+        self._prefix_stream = prefix_stream
+        self._provisional = None
+        #: the record events published (their sequence numbers)
+        self.emitted: Tuple[int, ...] = ()
+        #: why a publication did not happen (``None`` when nothing failed)
+        self.emission_failure: Optional[str] = None
+        #: the replay of the stream with the published records (``finish`` reuses it)
+        self.final_reduction: Optional[ShadowReductionResult] = None
+
+    @property
+    def result_occurrence_id(self) -> str:
+        return self._session.identity.result_occurrence_id
+
+    @property
+    def session(self) -> Any:
+        """The session, for the authority's read-only queries of its records (the
+        committed safe counterexample, the pair's stop state).  Producers must not
+        publish through it (``emit_records`` is the only publication)."""
+        return self._session
+
+    def provisional(self) -> Tuple[Outcome, Any]:
+        """``(candidate outcome, lifecycle projection)`` of the completed stream (computed once)."""
+        if self._provisional is None:
+            pilot = run_dual_write_pilot(
+                legacy_outcome=self._legacy_outcome,
+                reducer=self._session.reducer,
+                stream=self._prefix_stream,
+                terminalizations=tuple(self._session.terminalizations),
+            )
+            self._provisional = (
+                pilot.candidate.decision_receipt.outcome,
+                pilot.reduction.projection,
+            )
+        return self._provisional
+
+    def prefix_events(self) -> Tuple[Any, ...]:
+        """The recorded events of the completed stream (before the producer's records)."""
+        return tuple(self._prefix_stream.events)
+
+    def emit_records(self, intents: Sequence[EventIntent]) -> bool:
+        """Publish record events atomically, only if the contract admits them; ``True`` when published."""
+        batch = tuple(intents)
+        if self.emitted or self.emission_failure is not None:
+            raise ValueError("a pre-seal producer publishes its records once")
+        if not batch or any(
+            type(intent) is not EventIntent
+            or intent.event_type is not EventType.CONCRETE_EVIDENCE_RECORDED
+            for intent in batch
+        ):
+            raise ValueError("a pre-seal producer publishes record events only")
+        session = self._session
+        if session.stream_truncated or not session.event_contract.admits_records(batch):
+            self.emission_failure = "event_contract_not_admitted"
+            return False
+        # the publication is refused unless the sealed stream will be accepted with it:
+        # the candidate stream (the recorder's stream and the records) is replayed and
+        # checked against the rule the rebinding applies after the seal.  A failure of
+        # this check (or of the replay) is the producer's (its boundary records it).
+        self.emission_failure = "emission_failed"
+        prefix = session.recorder.prefix_view()
+        if tuple(prefix.events) != tuple(sorted(
+            self._prefix_stream.events, key=lambda item: item.header.sequence_number
+        )):
+            self.emission_failure = "rebinding_refused:the stream moved after the terminal selection"
+            return False
+        candidate_recorder = EventRecorder.continue_from_prefix(prefix)
+        candidate_recorder.append_many(batch)
+        candidate = candidate_recorder.seal()
+        reduction = session.reducer.replay(candidate)
+        refusal = session.execution_evidence_rebinding_refusal(
+            self._prefix_stream, self.provisional()[1], candidate, reduction
+        )
+        if refusal is not None:
+            self.emission_failure = f"rebinding_refused:{refusal}"
+            return False
+        # one atomic transaction: on any failure nothing is appended (``EventRecorder.append_many``
+        # stages every event first); the producer's own boundary records the failure
+        self.emitted = tuple(session.emit_many(batch))
+        # (``finish`` reuses it only for the sealed stream with the same chain digest)
+        self.final_reduction = reduction
+        self.emission_failure = None
+        return True
+
+
 class ProductionDualWritePilotConnector:
     """Default-off connector used by the production binary-check boundary."""
 
@@ -1717,7 +1934,15 @@ class ProductionDualWritePilotConnector:
         result: Any,
         *,
         case_id: str,
+        pre_seal: Optional[Callable[[PreSealContext], None]] = None,
     ) -> ProductionDualWriteEvidence:
+        """Complete, seal and decide the session.
+
+        ``pre_seal`` (Issue #336, E3 stage 2) is called once with a
+        ``PreSealContext`` after the stream is complete and before the decision;
+        it may only read the provisional decision and publish record events, and it
+        contains its own failures.
+        """
         if session.closed:
             raise ValueError("production dual-write pilot session is already closed")
         before_surface = self._legacy_surface(result)
@@ -1934,6 +2159,14 @@ class ProductionDualWritePilotConnector:
                 "terminal_timeout_candidate_selection"
             ] = terminal_timeout_candidate_selection
             session.terminalize(sequence_number, requirement_id)
+        pre_seal_context = None
+        if pre_seal is not None and not session.stream_truncated:
+            # Issue #336 (E3 stage 2): the concrete evidence producer runs here, before
+            # the decision, and its record enters this session's stream.  It cannot
+            # change the decision (record events only); its failures stay its own.
+            # the producer contains its own failures (``authority.decision.concrete_producer``)
+            pre_seal_context = PreSealContext(session, before_outcome, timeout_selection_stream)
+            pre_seal(pre_seal_context)
         if session.phase7_runtime is not None:
             session.phase7_runtime_result = session.phase7_runtime.finalize(
                 stream_id=f"phase7-{session.identity.result_occurrence_id}",
@@ -2029,10 +2262,32 @@ class ProductionDualWritePilotConnector:
                     session.domain_signal_error_details,
                 )))
             )
+        final_reduction = None
+        if pre_seal_context is not None and pre_seal_context.emitted:
+            # Issue #336 (E3 stage 2): the solver evidence was sealed on the terminal
+            # selection stream; the producer's record events extend it, so the evidence
+            # is bound to the replay of the sealed stream (record events only, no
+            # decision row changed: ``rebind_execution_evidence``).  The provisional
+            # projection is the selection stream's (computed before any publication).
+            # (the replay checked before the publication, when it is this stream's; a
+            # rebinding failure here is no producer's: the publication was checked)
+            final_reduction = pre_seal_context.final_reduction
+            if final_reduction is None or (
+                final_reduction.snapshot.event_stream_authority_digest
+                != stream.envelope.authority_chain_digest
+            ):
+                final_reduction = session.reducer.replay(stream)
+            session.rebind_execution_evidence(
+                timeout_selection_stream,
+                pre_seal_context.provisional()[1],
+                stream,
+                final_reduction,
+            )
         pilot_result = run_dual_write_pilot(
             legacy_outcome=before_outcome,
             reducer=session.reducer,
             stream=stream,
+            reduction=final_reduction,
             terminalizations=tuple(session.terminalizations),
             execution_authority_evidence_digests=tuple(
                 bundle.evidence_digest
@@ -2084,8 +2339,14 @@ def run_dual_write_pilot(
     retry_fallback_projection: Any = (),
     cli_batch_projection: Any = (),
     execution_authority_evidence_digests: Sequence[str] = (),
+    reduction: Optional[ShadowReductionResult] = None,
 ) -> DualWritePilotResult:
-    """Replay only explicit signals and retain the supplied v1 decision verbatim."""
+    """Replay only explicit signals and retain the supplied v1 decision verbatim.
+
+    ``reduction`` (Issue #336, E3 stage 2) is ``reducer.replay(stream)`` when the
+    caller already replayed this sealed stream (``finish`` rebinding the solver
+    evidence); it must name this stream's authority chain, else the stream is replayed.
+    """
 
     legacy = Outcome(legacy_outcome)
     stream.validate()
@@ -2096,7 +2357,14 @@ def run_dual_write_pilot(
             reason_id = recorded.authority_payload.occurrence_authority.occurrence.reason_id
             if reason_id not in PILOT_TYPED_CAUSE_KINDS:
                 raise ValueError("semantic reason is outside the narrow dual-write pilot")
-    reduction = reducer.replay(stream)
+    if reduction is None:
+        reduction = reducer.replay(stream)
+    elif (
+        type(reduction) is not ShadowReductionResult
+        or reduction.snapshot.event_stream_authority_digest
+        != stream.envelope.authority_chain_digest
+    ):
+        raise ValueError("the supplied reduction is not the replay of this stream")
     projection_digest = reduction.projection.lifecycle_projection_digest
     decisive_receipts = []
     error_receipts = []

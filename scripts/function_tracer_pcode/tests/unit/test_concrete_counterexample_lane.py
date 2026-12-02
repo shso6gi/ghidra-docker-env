@@ -258,18 +258,29 @@ def _sat_pair(*reasons, effect="blocks_disequivalence"):
     return projection, result
 
 
-def _concrete_lane(result, projection, left, right, analyses=None, *, deadline=600.0):
-    """The production lane inside an analysis deadline of ``deadline`` seconds (``None``: none)."""
+def _concrete_lane(result, projection, left, right, analyses=None, *, deadline=600.0, with_record=False):
+    """R and then the production lane inside an analysis deadline of ``deadline`` seconds
+    (``None``: none).  The provisional decision R sees is the result's decision."""
     from scripts.function_tracer_pcode.core.deadline import DeadlinePolicy, deadline_scope
+    from scripts.function_tracer_pcode.tests.unit._concrete_producer_harness import (
+        PreSealContextDouble,
+        producer_then_lane,
+    )
 
     analyses = analyses or (_analysis(), _analysis(0x2000))
     with deadline_scope(None if deadline is None else DeadlinePolicy(deadline)):
-        return run_production_conditional_lane(
-            result, projection=projection, analyses=analyses, observation_policy=NO_OBSERVATION,
-            solver_runner=_Solver(True),
-            concrete_subjects=lambda a1, a2, observation_inputs=None: _subjects(left, right, (a1, a2)),
-            concrete_options=SimpleNamespace(budget_seconds=30.0, step_limit=1000),
+        # Issue #336 (E3 stage 2): R runs before the decision; the lane issues from its record
+        diagnostics, record = producer_then_lane(
+            result, projection,
+            subjects_factory=lambda a1, a2, observation_inputs=None: _subjects(left, right, (a1, a2)),
+            analyses=analyses, lane=run_production_conditional_lane,
+            options=SimpleNamespace(budget_seconds=30.0, step_limit=1000),
+            context=PreSealContextDouble(projection, result.decision_receipt.outcome),
+            observation_policy=NO_OBSERVATION, solver_runner=_Solver(True),
         )
+        return (diagnostics, record) if with_record else diagnostics
+
+
 @pytest.mark.wall_clock   # the lane reads the analysis deadline (Issue #239)
 
 def test_a_confirmed_replay_discharges_only_the_sat_safety_causes_and_gives_conditional_not_eq():
@@ -432,15 +443,19 @@ def test_the_replay_runs_only_inside_an_analysis_deadline():
     # bring the pair process closer to the supervisor's timeout
     projection, result = _sat_pair(SAT_REASON)
     left = Fixed(_clean(13))
-    diagnostics = _concrete_lane(result, projection, left, Fixed(_clean(14)), deadline=None)
+    diagnostics, record = _concrete_lane(result, projection, left, Fixed(_clean(14)), deadline=None, with_record=True)
     assert left.requests == [] and result.conditional_outcome is None
-    payload = diagnostics["concrete_replay"]["artifact_payload"]
-    assert payload["non_decisive_reasons"] == ["concrete_replay_no_analysis_deadline"]
+    # Issue #336 (E3 stage 2): R does not start without a deadline; it leaves no artifact
+    assert record.activation.value == "no_analysis_deadline" and record.artifact is None
+    assert "concrete_replay" not in (diagnostics or {})
 @pytest.mark.wall_clock   # the lane reads the analysis deadline (Issue #239)
 
 def test_the_replay_budget_is_what_is_left_of_the_deadline():
+    # Issue #336 (E3 stage 2): what is left of the deadline after the finalization reserve
+    from scripts.function_tracer_pcode.authority.decision.concrete_producer import FINALIZE_RESERVE_FLOOR_SECONDS
+
     projection, result = _sat_pair(SAT_REASON)
     left, right = Fixed(_clean(13)), Fixed(_clean(14))
-    _concrete_lane(result, projection, left, right, deadline=5.0)
+    _concrete_lane(result, projection, left, right, deadline=FINALIZE_RESERVE_FLOOR_SECONDS + 5.0)
     assert 0 < left.requests[0].time_limit_seconds <= 5.0
     assert 0 < right.requests[0].time_limit_seconds <= left.requests[0].time_limit_seconds

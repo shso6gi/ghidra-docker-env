@@ -53,10 +53,14 @@ def _forbid_solver() -> None:
 
 def run(
     case_dir: Path, *, case_id: str, variant: str, fast_path: Optional[bool],
-    forbid_solver: bool,
+    forbid_solver: bool, concrete: bool = False,
 ) -> Dict[str, Any]:
     left = json.loads((case_dir / "left.json").read_text(encoding="utf-8"))
     right = json.loads((case_dir / "right.json").read_text(encoding="utf-8"))
+    # Issue #336 (E3 stage 2, AC 23): concrete execution on, the executors from concrete.json
+    concrete_recording = (
+        json.loads((case_dir / "concrete.json").read_text(encoding="utf-8")) if concrete else None
+    )
     if forbid_solver:
         _forbid_solver()
     started = time.monotonic()
@@ -65,6 +69,7 @@ def run(
         case_id=case_id + "-" + variant,
         monkeypatch=SimplePatcher(),
         identical_fast_path=fast_path,
+        concrete_recording=concrete_recording,
     )
     seconds = time.monotonic() - started
     return replay_report(
@@ -82,6 +87,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--fast-path", choices=sorted(FAST_PATH_CHOICES), default="recorded",
     )
     parser.add_argument("--forbid-solver", action="store_true")
+    parser.add_argument("--concrete", action="store_true")
     parser.add_argument("--output", required=True)
     args = parser.parse_args(argv)
 
@@ -89,6 +95,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         Path(args.case_dir), case_id=args.case_id, variant=args.variant,
         fast_path=FAST_PATH_CHOICES[args.fast_path],
         forbid_solver=bool(args.forbid_solver),
+        concrete=bool(args.concrete),
     )
     # 既定の JSON encoder だけを使う。``default=`` を付けると、serialize でき
     # ない値が黙って文字列になり、親が payload を authority へ通せなくなる。

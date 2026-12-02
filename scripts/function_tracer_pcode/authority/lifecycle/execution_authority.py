@@ -1951,6 +1951,29 @@ class SolverExecutionEvidenceBundle:
         if self.evidence_digest != expected:
             raise ValueError("solver execution evidence digest mismatch")
 
+    def rebound_to_final_projection(
+        self, registry: ProducerStageRegistry, final_lifecycle_projection_digest: str,
+    ) -> "SolverExecutionEvidenceBundle":
+        """The same solver history bound to a later final lifecycle projection.
+
+        Issue #336 (E3 stage 2): record events published after the terminal timeout
+        selection (``EventType.CONCRETE_EVIDENCE_RECORDED``) extend the stream, so the
+        final projection digest is not the one this bundle was sealed with.  The
+        caller (``ProductionDualWritePilotSession.rebind_execution_evidence``) checks
+        that the extension is record events only and that no decision row of the
+        projection changed; the census, the terminal projection and the selection are
+        carried unchanged and the whole bundle is sealed (and validated) again.
+        """
+        return type(self).seal(
+            registry=registry,
+            startup_receipt=self.startup_receipt,
+            census=self.census,
+            terminal_projection=self.terminal_projection,
+            terminal_selection=self.terminal_selection,
+            final_lifecycle_projection_digest=final_lifecycle_projection_digest,
+            observed_stream_receipt_digests=self.observed_stream_receipt_digests,
+        )
+
     def to_authority_dict(self, registry: ProducerStageRegistry) -> Mapping[str, Any]:
         self.validate(registry)
         startup = {

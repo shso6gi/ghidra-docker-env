@@ -51,6 +51,7 @@ from scripts.function_tracer_pcode.authority.decision.decision import (
 from scripts.function_tracer_pcode.authority.lifecycle.stream import (
     CauseObservedEventAuthority,
     CauseTransformedEventAuthority,
+    ConcreteEvidenceEventAuthority,
     DecisiveProofEventAuthority,
     ErrorEventAuthority,
     EventHeader,
@@ -246,6 +247,11 @@ def _decode_event_payload(
     if event_type == EventType.ERROR:
         _require_keys(payload, {"error_kind", "error_artifact_digest"})
         return ErrorEventAuthority(**payload)
+    if event_type == EventType.CONCRETE_EVIDENCE_RECORDED:
+        _require_keys(payload, {
+            "producer_version", "outcome", "artifact_digest", "evidence_record_digest",
+        })
+        return ConcreteEvidenceEventAuthority(**payload)
     raise ValueError(f"unsupported event type: {event_type}")
 
 

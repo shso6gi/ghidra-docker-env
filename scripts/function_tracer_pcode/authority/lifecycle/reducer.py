@@ -409,6 +409,12 @@ class ShadowLifecycleReducer:
                 error_event_bindings.append((
                     payload.error_kind, payload.error_artifact_digest
                 ))
+            elif event_type == EventType.CONCRETE_EVIDENCE_RECORDED:
+                # Issue #336 (E3 stage 2): a record of the concrete evidence producer.
+                # It has no decision effect: no cause, requirement, execution,
+                # decisive proof or error row is derived from it (the stream digest
+                # still binds it).
+                pass
 
         c_active = []
         q_open = []

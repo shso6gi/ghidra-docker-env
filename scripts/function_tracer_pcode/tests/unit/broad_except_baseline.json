@@ -486,6 +486,9 @@
     "authority.decision.canonical_result": {
       "main": {"logged": 0, "unlogged": 1}
     },
+    "authority.decision.concrete_producer": {
+      "run_concrete_producer": {"logged": 0, "unlogged": 1}
+    },
     "authority.decision.conditional_lane": {
       "run_production_conditional_lane": {"logged": 0, "unlogged": 1}
     },

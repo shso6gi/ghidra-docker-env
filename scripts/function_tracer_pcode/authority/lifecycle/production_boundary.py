@@ -6,7 +6,7 @@ import time
 from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict
+from typing import Any, Dict, Mapping
 
 from scripts.function_tracer_pcode.checker.workflow import (
     run_check_from_binaries as _run_legacy_check_from_binaries,
@@ -194,16 +194,17 @@ def _operational_binary_content_identity(value: Any) -> str:
     raise ValueError("binary content identity is not canonical")
 
 
-def _profiled_finish(connector: Any, session: Any, result: Any) -> Any:
+def _profiled_finish(connector: Any, session: Any, result: Any, pre_seal: Any = None) -> Any:
     """``connector.finish`` を呼ぶ。環境変数
     ``UNKNOWN_TAXONOMY_V2_PROFILE_FINISH_DIR`` が設定されていれば cProfile の
     統計をそのディレクトリへ書く（診断専用、判定には影響しない）。"""
     import os
 
+    extra = {} if pre_seal is None else {"pre_seal": pre_seal}
     profile_dir = os.environ.get("UNKNOWN_TAXONOMY_V2_PROFILE_FINISH_DIR")
     if not profile_dir:
         return connector.finish(
-            session, result, case_id=session.identity.result_occurrence_id
+            session, result, case_id=session.identity.result_occurrence_id, **extra
         )
     import cProfile
 
@@ -211,7 +212,7 @@ def _profiled_finish(connector: Any, session: Any, result: Any) -> Any:
     profiler.enable()
     try:
         return connector.finish(
-            session, result, case_id=session.identity.result_occurrence_id
+            session, result, case_id=session.identity.result_occurrence_id, **extra
         )
     finally:
         profiler.disable()
@@ -245,8 +246,57 @@ def _attach_boundary_seconds(result: Any, seconds: Dict[str, float]) -> None:
         return
 
 
+def _concrete_pre_seal(checker: Any, result: Any, holder: Dict[str, Any]) -> Any:
+    """The concrete evidence producer R as ``finish``'s pre-seal hook (Issue #336, E3 stage 2).
+
+    ``None`` when the checker has no concrete execution configured (the stage does
+    not exist: no record, no event).  The producer's record is left in ``holder``
+    for the conditional lane after the decision.
+    """
+
+    if getattr(checker, "concrete_replay", None) is None:
+        return None
+    from scripts.function_tracer_pcode.authority.decision.concrete_producer import (
+        run_concrete_producer,
+    )
+    from scripts.function_tracer_pcode.authority.decision.conditional_lane import (
+        return_width_parity_inputs,
+    )
+
+    def hook(context: Any) -> None:
+        started = time.monotonic()
+        journal_stage_start("concrete_producer", {"kind": "boundary"})
+        try:
+            holder["record"] = run_concrete_producer(
+                context,
+                result=result,
+                options=getattr(checker, "concrete_replay", None),
+                subjects_factory=getattr(checker, "concrete_replay_subjects", None),
+                analyses=getattr(result, "_conditional_lane_analyses", None),
+                pair_terminal=not pair_stop_state().allows_semantic_analysis(),
+                observation_inputs=return_width_parity_inputs,
+            )
+        finally:
+            holder["seconds"] = time.monotonic() - started
+            journal_stage_end("concrete_producer", holder["seconds"], {"kind": "boundary"})
+
+    return hook
+
+
+def _attach_concrete_producer(result: Any, holder: Mapping[str, Any]) -> None:
+    """R's record as a diagnostic of the result (never a verdict input)."""
+
+    record = holder.get("record")
+    if record is None:
+        return
+    current = dict(getattr(result, "diagnostics", None) or {})
+    current["concrete_producer"] = dict(record.to_json())
+    result.diagnostics = current
+
+
 def _run_conditional_lane(
     checker: Any, result: Any, *, projection: Any, session: Any = None,
+    concrete_record: Any = None, sealed_stream: Any = None,
 ) -> None:
     """conditional lane を起動し、診断だけ結果へ残す（判定は変えない）。
 
@@ -263,9 +313,20 @@ def _run_conditional_lane(
         run_production_conditional_lane,
     )
 
+    from scripts.function_tracer_pcode.authority.lifecycle.production_signals import (
+        COUNTEREXAMPLE_COMMITTED_STOP,
+    )
+
     # lane は signal scope の外（確定処理の後）で走るので、commit の記録は pair の session から読む。
     stop_reason = semantic_analysis_stop_reason(session)
-    if stop_reason is None:
+    # Issue #336 (E3 stage 2, D3): a committed pair issues from the concrete evidence R
+    # produced before the decision; the external-callee lane (new semantic analysis) stays stopped
+    committed = stop_reason == COUNTEREXAMPLE_COMMITTED_STOP
+    # Issue #336 (E3 stage 2): only a checker with concrete execution passes R's record
+    concrete_kwargs = {} if concrete_record is None and not committed else {
+        "concrete_record": concrete_record, "sealed_stream": sealed_stream, "external_lane": not committed,
+    }
+    if stop_reason is None or (committed and concrete_record is not None):
         diagnostics = run_production_conditional_lane(
             result,
             projection=projection,
@@ -277,10 +338,13 @@ def _run_conditional_lane(
             solver_runner=getattr(checker, "solver_runner", None),
             timeout=getattr(checker, "timeout", None),
             debug=bool(getattr(checker, "debug", False)),
-            # Issue #18 C2: the checker's concrete replay (None unless the CLI enabled it)
-            concrete_subjects=getattr(checker, "concrete_replay_subjects", None),
-            concrete_options=getattr(checker, "concrete_replay", None),
+            **concrete_kwargs,
         )
+        if committed and isinstance(diagnostics, Mapping):
+            diagnostics = {**diagnostics, "skipped_external_lane": stop_reason}
+        elif committed:
+            # R left nothing the lane could issue from: the lane did not run (as before E3 stage 2)
+            diagnostics = {"skipped": stop_reason, "pair_stop_state": pair_stop_state().value}
     else:
         # pair が terminal（G4-c）か、安全な counterexample を commit 済み（#130 S3 / A-5）。
         diagnostics = {
@@ -568,10 +632,15 @@ def run_check_from_binaries_with_v2_pilot(
         boundary_seconds["conditional_lane"] = 0.0
         authority_finalize_started = time.monotonic()
         journal_stage_start("authority_finalize", {"kind": "boundary"})
+        concrete_holder: Dict[str, Any] = {}
+        # Issue #336 (E3 stage 2): R runs inside finish, before the decision (only when the
+        # checker has concrete execution configured; otherwise finish is called as before)
+        concrete_hook = _concrete_pre_seal(checker, result, concrete_holder)
+        finish_extra = {} if concrete_hook is None else {"pre_seal": concrete_hook}
         try:
             # Issue #106 PR-106-A: authority の確定は期限で止めない（確定した判定を捨てない）
             with deadline_finalization():
-                evidence = _profiled_finish(connector, session, result)
+                evidence = _profiled_finish(connector, session, result, **finish_extra)
         except Exception as exc:
             boundary_seconds["authority_finalize"] = (
                 time.monotonic() - authority_finalize_started
@@ -689,6 +758,11 @@ def run_check_from_binaries_with_v2_pilot(
                     result,
                     projection=evidence.pilot_result.reduction.projection,
                     session=session,
+                    # Issue #336 (E3 stage 2): R's record and the stream it must be in
+                    **({} if concrete_hook is None else {
+                        "concrete_record": concrete_holder.get("record"),
+                        "sealed_stream": getattr(evidence.pilot_result, "sealed_event_stream", None),
+                    }),
                 )
                 boundary_seconds["conditional_lane"] = (
                     time.monotonic() - conditional_lane_started
@@ -704,6 +778,10 @@ def run_check_from_binaries_with_v2_pilot(
                 # complete; sealing this earlier produced durable null
                 # identities that no later digest rebound could repair.
                 result._canonical_finalization_context = (evidence, session)
+        # Issue #336 (E3 stage 2): R's record (it ran inside ``authority_finalize``)
+        _attach_concrete_producer(result, concrete_holder)
+        if "seconds" in concrete_holder:
+            boundary_seconds["concrete_producer"] = concrete_holder["seconds"]
         boundary_seconds["finish"] = time.monotonic() - finish_started
         # 残差 = finalization context の設置・例外処理・reconciliation など、
         # authority finalize でも conditional lane でもない区間。

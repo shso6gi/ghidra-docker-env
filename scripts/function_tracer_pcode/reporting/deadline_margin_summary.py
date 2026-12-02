@@ -118,7 +118,11 @@ TRIP_NOTE = "deadline_tripped"
 #: margin の和に入る区間（``needed`` は確認用の合計）。採用式の項の表（acceptance）が唯一の一覧
 MARGIN_INTERVALS = tuple(acceptance.TERM_POOLS)
 INTERVALS = MARGIN_INTERVALS + ("needed",)
-POST_TRIP_STAGES = ("authority_finalize", "conditional_lane", "close_programs", "result_emit")
+#: Issue #336 (E3 stage 2): ``concrete_producer`` (R) runs inside ``authority_finalize``; its own
+#: time is its own part (the innermost open stage owns each instant)
+POST_TRIP_STAGES = (
+    "authority_finalize", "concrete_producer", "conditional_lane", "close_programs", "result_emit",
+)
 POST_TRIP_PARTS = POST_TRIP_STAGES + ("other",)
 #: p99 を名乗る最小の件数（それ未満は max と median / p90 だけ）
 P99_MIN_SAMPLES = 100

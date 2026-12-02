@@ -716,6 +716,105 @@ def _unwrap(value: Any) -> Any:
     return value
 
 
+def _plain_json(value: Any) -> Any:
+    """A recorded executor answer as plain JSON data (dataclasses as their fields)."""
+    import dataclasses
+
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _plain_json(dataclasses.asdict(value))
+    if isinstance(value, Mapping):
+        return {str(k): _plain_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json(v) for v in value]
+    if hasattr(value, "value") and isinstance(getattr(value, "value"), (str, int)) and not isinstance(value, (bool, int, str)):
+        return value.value
+    return value
+
+
+def _record_concrete_executors(proxies: Mapping[str, Any]) -> Dict[str, Any]:
+    """Record what ``open_executor`` answers for each side (Issue #336, AC 23).
+
+    The production adapter calls ``open_executor`` with the program it holds (the
+    recording proxy); the real executor needs the real program.  Every answer the
+    replay needs is recorded: the program facts, the ABI per function entry (or the
+    refusal), each register location the proof named and every run's trace.
+    """
+    from scripts.function_tracer_pcode.ghidra import concrete_executor
+
+    real_open = concrete_executor.open_executor
+    sides_by_proxy = {id(proxy): side for side, proxy in proxies.items()}
+    sides: Dict[str, Any] = {}
+
+    def recording_open(program, **options):
+        side = sides_by_proxy.get(id(program))
+        executor = real_open(_unwrap(program), record=True, **options)
+        if side is None:
+            raise RecordingError("open_executor of a program that is not one of the pair's")
+        if isinstance(executor, concrete_executor.ExecutorRefusal):
+            sides.setdefault(side, {})["refusal"] = {"reason": executor.reason.value, "detail": executor.detail}
+            return executor
+        recorded = sides.setdefault(side, {})
+        recorded.setdefault("program_facts", _plain_json(executor.program_facts))
+        for key in ("function_abi",):
+            recorded.setdefault(key, {})
+        for key in ("locations", "traces"):
+            recorded.setdefault(key, [])
+        execute, locate, function_abi = executor.execute, executor.register_location, executor.function_abi
+
+        def recorded_execute(request):
+            result = execute(request)
+            recorded["traces"].append(_plain_json(executor.last_trace))
+            return result
+
+        def recorded_locate(space, offset, size):
+            location = locate(space, offset, size)
+            row = [space, int(offset), int(size), None if location is None else _plain_json(location)]
+            if row not in recorded["locations"]:
+                recorded["locations"].append(row)
+            return location
+
+        def recorded_function_abi(entry):
+            abi = function_abi(entry)
+            recorded["function_abi"][str(int(entry))] = (
+                {"reason": abi.reason.value, "detail": abi.detail}
+                if isinstance(abi, concrete_executor.ExecutorRefusal) else abi.abi_id.value
+            )
+            return abi
+
+        executor.execute = recorded_execute
+        executor.register_location = recorded_locate
+        executor.function_abi = recorded_function_abi
+        return executor
+
+    concrete_executor.open_executor = recording_open
+
+    # the callers' demand of the return registers (Issue #327) is read with Ghidra's block
+    # model on the real program: recorded per (entry, registers), answered at replay
+    from scripts.function_tracer_pcode.ghidra import return_use_evidence
+
+    real_scan = return_use_evidence.scan_return_use_or_failure
+
+    def recording_scan(program, entry_offset, register_names, **options):
+        side = sides_by_proxy.get(id(program))
+        if side is None:
+            raise RecordingError("a return-use scan of a program that is not one of the pair's")
+        evidence = real_scan(_unwrap(program), entry_offset, register_names, **options)
+        sides.setdefault(side, {}).setdefault("return_use", []).append({
+            "entry": int(entry_offset),
+            "registers": sorted([str(k), str(v)] for k, v in dict(register_names).items()),
+            "evidence": _plain_json(evidence.to_json()),
+        })
+        return evidence
+
+    return_use_evidence.scan_return_use_or_failure = recording_scan
+
+    def restore() -> None:
+        concrete_executor.open_executor = real_open
+        return_use_evidence.scan_return_use_or_failure = real_scan
+
+    return {"sides": sides, "restore": restore}
+
+
 def _raises(exc: BaseException) -> Mapping[str, Any]:
     return {
         "raises": {
@@ -998,13 +1097,32 @@ def record(args: argparse.Namespace) -> int:
             analyzer_factory=collector.wrap(recorded_analyzer_factory),
         )
         checker.v2_dual_write_pilot_connector = build_default_cutover_connector()
-        result = checker.check_from_binaries(
-            proxies["left"], proxies["right"],
-            args.function, args.function,
-            binary1_id=args.binary_ids[0], binary2_id=args.binary_ids[1],
-            binary1_content_identity=_content_identity(left_path),
-            binary2_content_identity=_content_identity(right_path),
-        )
+        concrete_recording = None
+        analysis_deadline = None
+        if args.concrete:
+            # Issue #336 (E3 stage 2, AC 23): the concrete executors run Ghidra's emulator
+            # on the real programs; what they answered is recorded next to the P-code
+            from scripts.function_tracer_pcode.checker.concrete_replay import ConcreteReplayOptions
+            from scripts.function_tracer_pcode.core.deadline import DeadlinePolicy
+
+            checker.concrete_replay = ConcreteReplayOptions()
+            analysis_deadline = DeadlinePolicy(float(args.analysis_deadline))
+            concrete_recording = _record_concrete_executors(proxies)
+        try:
+            result = checker.check_from_binaries(
+                proxies["left"], proxies["right"],
+                args.function, args.function,
+                binary1_id=args.binary_ids[0], binary2_id=args.binary_ids[1],
+                binary1_content_identity=_content_identity(left_path),
+                binary2_content_identity=_content_identity(right_path),
+                analysis_deadline=analysis_deadline,
+                # with --concrete the run is the CLI's: its recovery phases (the type-hypothesis
+                # retries) are on, as ``cli.commands.equivalence`` sets by default
+                retry_with_type_fix=bool(args.concrete),
+            )
+        finally:
+            if concrete_recording is not None:
+                concrete_recording["restore"]()
         payload = result.to_dict()
         finalization = getattr(result, "_canonical_finalization_context", None)
         if finalization is None:
@@ -1068,6 +1186,19 @@ def record(args: argparse.Namespace) -> int:
             for line in recorder.stateful_members[:10]:
                 print("[record] stateful: " + line)
 
+        if concrete_recording is not None:
+            recording = {
+                "schema": "recorded-concrete-executors-v1",
+                "options": {"budget_seconds": checker.concrete_replay.budget_seconds,
+                            "run_time_limit_seconds": checker.concrete_replay.run_time_limit_seconds,
+                            "step_limit": checker.concrete_replay.step_limit},
+                "analysis_deadline_seconds": float(args.analysis_deadline),
+                "check": {"retry_with_type_fix": True},
+                "sides": concrete_recording["sides"],
+            }
+            (output_dir / "concrete.json").write_text(
+                json.dumps(recording, ensure_ascii=False, sort_keys=True, indent=1) + "\n", encoding="utf-8",
+            )
         (output_dir / "analysis_snapshot.json").write_text(
             json.dumps(
                 collector.payload(), ensure_ascii=False, sort_keys=True, indent=1,
@@ -1183,6 +1314,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--work-dir", default=None)
     parser.add_argument(
         "--identical-fast-path", choices=("on", "off"), default="off",
+    )
+    parser.add_argument(
+        "--concrete", action="store_true",
+        help="concrete execution on (Issue #336 AC 23): also record the executors to concrete.json",
+    )
+    parser.add_argument(
+        "--analysis-deadline", type=float, default=600.0,
+        help="the analysis deadline of the recording run with --concrete (seconds)",
     )
     args = parser.parse_args(argv)
     if args.compare is not None:
