@@ -2525,8 +2525,9 @@ def test_v2_typed_call_producer_uses_pinned_execution_and_live_q_open_assignment
     ) == 2
 
 
-def test_v2_call_effect_pilot_completes_stages_but_keeps_semantic_arms_open():
-    pytest.importorskip("z3")
+def v2_call_stage_chain_session():
+    """A production pilot session whose call/effect stages ran (one solver evidence
+    bundle is sealed at the terminal selection); used by the Issue #336 stage-2 tests."""
     install_execution_authority_signing_key(
         "v2-call-pilot-chain-key", b"c" * 32
     )
@@ -2614,6 +2615,12 @@ def test_v2_call_effect_pilot_completes_stages_but_keeps_semantic_arms_open():
         "inline_region_semantic_proof",
         "callee_summary_semantic_proof",
     }
+    return connector, session
+
+
+def test_v2_call_effect_pilot_completes_stages_but_keeps_semantic_arms_open():
+    pytest.importorskip("z3")
+    connector, session = v2_call_stage_chain_session()
     evidence = connector.finish(
         session,
         SimpleNamespace(

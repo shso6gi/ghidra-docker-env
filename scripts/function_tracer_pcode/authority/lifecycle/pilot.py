@@ -1275,6 +1275,78 @@ class ProductionDualWritePilotSession:
         else:
             self._rollback_unclaimed_phase7_transaction(signal)
 
+    def rebind_execution_evidence(
+        self,
+        selection_stream: SealedEventStream,
+        selection_projection: Any,
+        final_stream: SealedEventStream,
+        final_reduction: ShadowReductionResult,
+    ) -> None:
+        """Bind the solver execution evidence to the final stream (Issue #336, E3 stage 2).
+
+        The domains seal their ``SolverExecutionEvidenceBundle`` at the terminal
+        timeout selection, with the lifecycle projection of ``selection_stream``
+        as the final one.  Record events a pre-seal producer published afterwards
+        (``PreSealContext.emit_records``) extend the stream; this rebinds every
+        bundle to ``final_reduction`` (the replay of ``final_stream``, the sealed
+        stream) when, and only when,
+
+        * the sealed stream is ``selection_stream`` followed by record events only,
+        * every bundle was sealed with ``selection_projection`` as its final one, and
+        * no decision row of the projection changed (active causes, open
+          requirements, blocker eligibility, semantic causes, satisfaction).
+
+        Anything else raises: the evidence is never moved onto a stream whose
+        decision differs from the one its history was selected on.
+        """
+        if final_reduction.snapshot.event_stream_authority_digest != (
+            final_stream.envelope.authority_chain_digest
+        ):
+            raise ValueError("the final reduction is not the replay of the sealed stream")
+        final = final_reduction.projection
+        prefix = tuple(sorted(selection_stream.events, key=lambda item: item.header.sequence_number))
+        events = tuple(sorted(final_stream.events, key=lambda item: item.header.sequence_number))
+        if tuple(event.authority_digest for event in events[:len(prefix)]) != tuple(
+            event.authority_digest for event in prefix
+        ):
+            raise ValueError("the sealed stream does not extend the terminal selection stream")
+        if any(
+            event.header.event_type is not EventType.CONCRETE_EVIDENCE_RECORDED
+            for event in events[len(prefix):]
+        ):
+            raise ValueError("only record events may follow the terminal selection")
+        for name in (
+            "result_occurrence_id",
+            "c_active_base_digest",
+            "q_open_base_digest",
+            "blocker_eligibility_base_digest",
+            "semantic_cause_projection_digest",
+            "satisfaction_projection_digest",
+        ):
+            if getattr(final, name) != getattr(selection_projection, name):
+                raise ValueError(f"record events changed the lifecycle projection ({name})")
+        rebound = []
+        replaced: Dict[int, Any] = {}
+        for registry, bundle in self.execution_authority_evidence_bundles:
+            if bundle.final_lifecycle_projection_digest != (
+                selection_projection.lifecycle_projection_digest
+            ):
+                raise ValueError("solver evidence was not sealed on the terminal selection stream")
+            new = bundle.rebound_to_final_projection(
+                registry, final.lifecycle_projection_digest
+            )
+            replaced[id(bundle)] = new
+            rebound.append((registry, new))
+        self.execution_authority_evidence_bundles[:] = rebound
+        # the domains also keep their bundle in their signal state: no stale copy stays
+        for key, value in tuple(self.domain_signal_state.items()):
+            if id(value) in replaced:
+                self.domain_signal_state[key] = replaced[id(value)]
+            elif isinstance(value, dict):
+                for inner, item in tuple(value.items()):
+                    if id(item) in replaced:
+                        value[inner] = replaced[id(item)]
+
     def terminalize(self, event_sequence_number: int, proof_requirement_id: str) -> None:
         if self.closed:
             raise ValueError("production dual-write pilot session is closed")
@@ -2033,12 +2105,14 @@ class ProductionDualWritePilotConnector:
                 "terminal_timeout_candidate_selection"
             ] = terminal_timeout_candidate_selection
             session.terminalize(sequence_number, requirement_id)
+        pre_seal_context = None
         if pre_seal is not None and not session.stream_truncated:
             # Issue #336 (E3 stage 2): the concrete evidence producer runs here, before
             # the decision, and its record enters this session's stream.  It cannot
             # change the decision (record events only); its failures stay its own.
             # the producer contains its own failures (``authority.decision.concrete_producer``)
-            pre_seal(PreSealContext(session, before_outcome, timeout_selection_stream))
+            pre_seal_context = PreSealContext(session, before_outcome, timeout_selection_stream)
+            pre_seal(pre_seal_context)
         if session.phase7_runtime is not None:
             session.phase7_runtime_result = session.phase7_runtime.finalize(
                 stream_id=f"phase7-{session.identity.result_occurrence_id}",
@@ -2134,10 +2208,25 @@ class ProductionDualWritePilotConnector:
                     session.domain_signal_error_details,
                 )))
             )
+        final_reduction = None
+        if pre_seal_context is not None and pre_seal_context.emitted:
+            # Issue #336 (E3 stage 2): the solver evidence was sealed on the terminal
+            # selection stream; the producer's record events extend it, so the evidence
+            # is bound to the replay of the sealed stream (record events only, no
+            # decision row changed: ``rebind_execution_evidence``).  The provisional
+            # projection is the selection stream's (computed before any publication).
+            final_reduction = session.reducer.replay(stream)
+            session.rebind_execution_evidence(
+                timeout_selection_stream,
+                pre_seal_context.provisional()[1],
+                stream,
+                final_reduction,
+            )
         pilot_result = run_dual_write_pilot(
             legacy_outcome=before_outcome,
             reducer=session.reducer,
             stream=stream,
+            reduction=final_reduction,
             terminalizations=tuple(session.terminalizations),
             execution_authority_evidence_digests=tuple(
                 bundle.evidence_digest
@@ -2189,8 +2278,14 @@ def run_dual_write_pilot(
     retry_fallback_projection: Any = (),
     cli_batch_projection: Any = (),
     execution_authority_evidence_digests: Sequence[str] = (),
+    reduction: Optional[ShadowReductionResult] = None,
 ) -> DualWritePilotResult:
-    """Replay only explicit signals and retain the supplied v1 decision verbatim."""
+    """Replay only explicit signals and retain the supplied v1 decision verbatim.
+
+    ``reduction`` (Issue #336, E3 stage 2) is ``reducer.replay(stream)`` when the
+    caller already replayed this sealed stream (``finish`` rebinding the solver
+    evidence); it must name this stream's authority chain, else the stream is replayed.
+    """
 
     legacy = Outcome(legacy_outcome)
     stream.validate()
@@ -2201,7 +2296,14 @@ def run_dual_write_pilot(
             reason_id = recorded.authority_payload.occurrence_authority.occurrence.reason_id
             if reason_id not in PILOT_TYPED_CAUSE_KINDS:
                 raise ValueError("semantic reason is outside the narrow dual-write pilot")
-    reduction = reducer.replay(stream)
+    if reduction is None:
+        reduction = reducer.replay(stream)
+    elif (
+        type(reduction) is not ShadowReductionResult
+        or reduction.snapshot.event_stream_authority_digest
+        != stream.envelope.authority_chain_digest
+    ):
+        raise ValueError("the supplied reduction is not the replay of this stream")
     projection_digest = reduction.projection.lifecycle_projection_digest
     decisive_receipts = []
     error_receipts = []

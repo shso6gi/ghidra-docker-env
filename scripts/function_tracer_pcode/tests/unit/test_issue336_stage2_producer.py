@@ -371,13 +371,40 @@ def test_rs_own_deadline_stops_r_and_never_the_pair():
 
 
 @pytest.mark.wall_clock
-def test_a_spent_budget_runs_nothing_but_is_recorded():
+def test_a_deadline_spent_before_r_costs_nothing_not_even_the_provisional_replay():
+    # a heavy finalization runs past the analysis deadline (it has no checkpoint): by the time
+    # finish reaches R, no more than the reserve's floor is left (runner regression at 21552009:
+    # dart/test N_B16/O_B13 paid the provisional replay, ~8 s, at 538 s of a 600 s process limit)
     projection, result = _sat_pair(SAT_REASON)
     left = Fixed(_clean(13))
     context = PreSealContextDouble(projection)
     with _PairScope(seconds=FINALIZE_RESERVE_FLOOR_SECONDS - 1.0) as scope:
         record = run_producer(context, result, subjects_factory=_factory(left, Fixed(_clean(14))), analyses=ANALYSES)
         _assert_pair_untouched(scope)
+    assert record.activation is ProducerActivation.NO_BUDGET and left.requests == []
+    assert context.provisional_calls == 0 and record.provisional_outcome is None
+    assert record.artifact is None and context.published == []
+    assert result.conditional_outcome is None
+
+
+@pytest.mark.wall_clock
+def test_a_budget_spent_by_the_reserve_runs_nothing_but_is_recorded():
+    projection, result = _sat_pair(SAT_REASON)
+    ticks = {"now": 1000.0}
+
+    class SlowProvisional(PreSealContextDouble):
+        def provisional(self):
+            if self.provisional_calls == 0:
+                ticks["now"] += 2.0   # the replay took 2 s: the reserve is floor + 20 s
+            return super().provisional()
+
+    left = Fixed(_clean(13))
+    context = SlowProvisional(projection)
+    with _PairScope(seconds=FINALIZE_RESERVE_FLOOR_SECONDS + 10.0) as scope:
+        record = run_producer(context, result, subjects_factory=_factory(left, Fixed(_clean(14))), analyses=ANALYSES,
+                              clock=lambda: ticks["now"])
+        _assert_pair_untouched(scope)
+    assert record.activation is ProducerActivation.RUN
     assert record.stop is ProducerStop.BUDGET_EXHAUSTED and left.requests == []
     assert record.artifact.non_decisive_reasons == ("concrete_replay_budget_exhausted",)
     (event,) = context.published   # a non-decisive artifact is recorded too
@@ -771,3 +798,149 @@ def test_the_production_stage_supplies_smt_and_committed_inputs_only():
                 users.add(relative)
     # only the module that defines them (and the replay that accepts every kind)
     assert users <= {"concrete/input_candidate.py"}
+
+
+# --- R's record after the solver evidence (runner regression at 21552009: 22 pairs ERROR) ---------------
+#
+# The domains seal their solver execution evidence at the terminal timeout selection, with the lifecycle
+# projection of that stream as the *final* one; R's record extends the stream.  ``finish`` now rebinds the
+# evidence to the replay of the sealed stream, only for record events and an unchanged decision.
+
+
+def _record_intent(digest="a" * 64):
+    from scripts.function_tracer_pcode.authority.lifecycle.stream import ConcreteEvidenceEventAuthority
+
+    return EventIntent(EventType.CONCRETE_EVIDENCE_RECORDED, ConcreteEvidenceEventAuthority(
+        producer_version=producer_module.CONCRETE_PRODUCER_VERSION, outcome="NO_EVIDENCE",
+        artifact_digest=digest, evidence_record_digest=None,
+    ))
+
+
+def _finish_call_effect_session(pre_seal=None):
+    from scripts.function_tracer_pcode.tests.unit.test_call_effect_obligations import v2_call_stage_chain_session
+
+    connector, session = v2_call_stage_chain_session()
+    legacy = SimpleNamespace(error_message=None, is_equivalent=None, failure_status=None, failure_message=None,
+                             is_timeout=lambda: False)
+    evidence = connector.finish(session, legacy, case_id="issue336-solver-evidence", pre_seal=pre_seal)
+    return evidence, session
+
+
+def test_a_record_after_the_solver_evidence_rebinds_it_to_the_final_stream():
+    pytest.importorskip("z3")
+    without, _ = _finish_call_effect_session()
+    seen = {}
+
+    def pre_seal(context):
+        seen["sealed_on"] = context.session.execution_authority_evidence_bundles[0][1]
+        seen["provisional"] = context.provisional()
+        assert context.emit_records((_record_intent(),)) is True
+
+    evidence, session = _finish_call_effect_session(pre_seal)
+    evidence.validate()
+    evidence.to_dict()
+    (registry, bundle), = evidence.execution_authority_evidence_bundles
+    final = evidence.pilot_result.reduction.projection
+    before = seen["sealed_on"]
+    # sealed on the selection stream, rebound to the sealed stream: same history, final projection
+    assert before.final_lifecycle_projection_digest == seen["provisional"][1].lifecycle_projection_digest
+    assert bundle.final_lifecycle_projection_digest == final.lifecycle_projection_digest != (
+        before.final_lifecycle_projection_digest)
+    assert bundle.census is before.census and bundle.terminal_selection is before.terminal_selection
+    assert bundle.observed_stream_receipt_digests == before.observed_stream_receipt_digests
+    assert evidence.pilot_result.execution_authority_evidence_digests[0] == bundle.evidence_digest
+    # no stale copy in the domain state
+    assert all(value is not before for value in session.domain_signal_state.values())
+    assert all(item is not before for value in session.domain_signal_state.values() if isinstance(value, dict)
+               for item in value.values())
+    # the record is in the stream, the decision and its rows are those without R
+    assert len(_records(evidence.pilot_result.sealed_event_stream.events)) == 1
+    other = without.pilot_result
+    assert evidence.pilot_result.candidate.decision_receipt.outcome is other.candidate.decision_receipt.outcome
+    # (row digests carry each session's own occurrence ids: compare the rows' meaning)
+    def rows(projection):
+        return (sorted((r.reason_id, r.decision_effect) for r in projection.c_active_base),
+                sorted(r.proof_kind for r in projection.q_open_base))
+
+    assert rows(final) == rows(other.reduction.projection)
+    # within the session, rebinding required the decision rows of the selection stream unchanged
+    for name in ("c_active_base_digest", "q_open_base_digest", "blocker_eligibility_base_digest",
+                 "satisfaction_projection_digest"):
+        assert getattr(final, name) == getattr(seen["provisional"][1], name)
+
+
+def test_without_a_record_the_solver_evidence_is_not_rebound():
+    pytest.importorskip("z3")
+    seen = {}
+
+    def pre_seal(context):
+        seen["sealed_on"] = context.session.execution_authority_evidence_bundles[0][1]
+
+    evidence, _ = _finish_call_effect_session(pre_seal)
+    assert evidence.execution_authority_evidence_bundles[0][1] is seen["sealed_on"]
+
+
+def test_the_rebinding_refuses_anything_but_records_on_an_unchanged_decision():
+    pytest.importorskip("z3")
+    from dataclasses import replace
+
+    from scripts.function_tracer_pcode.authority.lifecycle.pilot import run_dual_write_pilot
+
+    captured = {}
+
+    def pre_seal(context):
+        captured["selection"] = context._prefix_stream
+        captured["projection"] = context.provisional()[1]
+        assert context.emit_records((_record_intent(),)) is True
+
+    evidence, session = _finish_call_effect_session(pre_seal)
+    stream = evidence.pilot_result.sealed_event_stream
+    reduction = evidence.pilot_result.reduction
+    selection, projection = captured["selection"], captured["projection"]
+    session.execution_authority_evidence_bundles[:] = [
+        (registry, bundle.rebound_to_final_projection(registry, projection.lifecycle_projection_digest))
+        for registry, bundle in session.execution_authority_evidence_bundles
+    ]
+    # a decision row that differs
+    with pytest.raises(ValueError, match="changed the lifecycle projection"):
+        session.rebind_execution_evidence(
+            selection, replace(projection, q_open_base_digest="0" * 64), stream, reduction)
+    # an event other than a record after the selection stream (a shorter "selection" prefix)
+    from scripts.function_tracer_pcode.authority.lifecycle.stream import SealedEventStream
+
+    events = tuple(sorted(selection.events, key=lambda e: e.header.sequence_number))
+    shorter = SealedEventStream(replace(selection.envelope, authority_chain_digest=events[-2].authority_digest),
+                                events[:-1])
+    with pytest.raises(ValueError, match="only record events"):
+        session.rebind_execution_evidence(shorter, projection, stream, reduction)
+    # a reduction of another stream
+    with pytest.raises(ValueError, match="not the replay of the sealed stream"):
+        session.rebind_execution_evidence(selection, projection, selection, reduction)
+    with pytest.raises(ValueError, match="not the replay of this stream"):
+        run_dual_write_pilot(legacy_outcome=Outcome.UNKNOWN, reducer=session.reducer, stream=selection,
+                             reduction=reduction)
+    # evidence sealed on another projection is never moved
+    session.execution_authority_evidence_bundles[:] = [
+        (registry, bundle.rebound_to_final_projection(registry, "f" * 64))
+        for registry, bundle in session.execution_authority_evidence_bundles
+    ]
+    with pytest.raises(ValueError, match="not sealed on the terminal selection stream"):
+        session.rebind_execution_evidence(selection, projection, stream, reduction)
+
+
+@pytest.mark.parametrize("remaining, expected, consulted", [
+    (5.0, ProducerActivation.NO_BUDGET, False),
+    (producer_module.FINALIZE_RESERVE_FLOOR_SECONDS, ProducerActivation.NO_BUDGET, False),
+    (producer_module.FINALIZE_RESERVE_FLOOR_SECONDS + 1.0, ProducerActivation.RUN, True),
+    (None, ProducerActivation.RUN, True),
+])
+def test_a_spent_deadline_stops_r_before_the_provisional_replay(remaining, expected, consulted):
+    calls = []
+
+    def provisional():
+        calls.append(1)
+        return Outcome.UNKNOWN
+
+    assert producer_activation(pair_terminal=False, analysis_deadline=True, has_input=True,
+                               provisional_outcome=provisional, remaining_seconds=remaining) is expected
+    assert bool(calls) is consulted

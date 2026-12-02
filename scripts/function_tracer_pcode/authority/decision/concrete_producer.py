@@ -18,6 +18,8 @@ pair terminal (deadline, limitation,     not started (``PAIR_TERMINAL``, G4-c)
 internal bug)
 no analysis deadline                     not started (``NO_ANALYSIS_DEADLINE``)
 no input candidate                       not started (``NO_INPUT``)
+deadline leaves no more than the reserve not started (``NO_BUDGET``; checked before the
+floor                                    provisional decision, which replays the stream)
 provisional decision NOT_EQ / EQ         not started (``NOT_NEEDED``)
 provisional decision TIMEOUT / ERROR     not started (``NOT_ELIGIBLE``)
 provisional decision UNKNOWN             **started** (``RUN``), committed pairs included
@@ -25,7 +27,10 @@ provisional decision UNKNOWN             **started** (``RUN``), committed pairs 
 
 The provisional decision is the candidate decision of the completed stream
 (``PreSealContext.provisional``); it is the decision ``finish`` makes, because
-R publishes record events only (no decision effect).
+R publishes record events only (no decision effect).  Every row before it is
+cheap: a pair whose deadline is already (nearly) spent when ``finish`` reaches R
+-- a heavy finalization runs past the analysis deadline, it has no checkpoint --
+pays nothing for R, not even the provisional replay.
 
 Inputs.  A pair that committed a safe counterexample (#130 A-5) replays that
 counterexample only (D3: verifying the evidence the pair already has is not new
@@ -93,6 +98,9 @@ class ProducerActivation(str, Enum):
     PAIR_TERMINAL = "pair_terminal"
     NO_ANALYSIS_DEADLINE = "no_analysis_deadline"
     NO_INPUT = "no_input"
+    #: the pair's deadline leaves no more than ``FINALIZE_RESERVE_FLOOR_SECONDS``: R does
+    #: not start, and the provisional decision (a replay of the stream) is not computed
+    NO_BUDGET = "no_budget"
     NOT_NEEDED = "not_needed"
     NOT_ELIGIBLE = "not_eligible"
     #: deciding the activation itself failed (reading the commit record, the provisional
@@ -121,6 +129,7 @@ class CommittedInputStatus(str, Enum):
 def producer_activation(
     *, pair_terminal: bool, analysis_deadline: bool, has_input: bool,
     provisional_outcome: Optional[Callable[[], Outcome]],
+    remaining_seconds: Optional[float] = None,
 ) -> ProducerActivation:
     """The activation table (module docstring).  ``provisional_outcome`` is called
     only when every cheaper row has passed (it replays the stream)."""
@@ -130,6 +139,8 @@ def producer_activation(
         return ProducerActivation.NO_ANALYSIS_DEADLINE
     if not has_input:
         return ProducerActivation.NO_INPUT
+    if remaining_seconds is not None and remaining_seconds <= FINALIZE_RESERVE_FLOOR_SECONDS:
+        return ProducerActivation.NO_BUDGET
     if provisional_outcome is None:
         raise ValueError("the activation needs the provisional decision")
     outcome = Outcome(provisional_outcome())
@@ -429,6 +440,7 @@ def _activate(record: ProducerRecord, context: Any, *, result: Any, options: Any
         analysis_deadline=deadline is not None,
         has_input=bool(candidates) and analyses is not None,
         provisional_outcome=provisional,
+        remaining_seconds=deadline.remaining_seconds() if deadline is not None else None,
     )
     if provisional_seconds:
         record.provisional_seconds = round(provisional_seconds[0], 4)
