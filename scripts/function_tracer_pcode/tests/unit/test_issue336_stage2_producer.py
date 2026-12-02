@@ -589,7 +589,8 @@ def test_the_event_intent_names_the_record_or_its_absence():
 
 # ------------------------------------------------- AC 15 / 17: the production pair flow
 
-def _pair_flow(*, concrete, subjects_factory=None, patch_admission=None, hook_error=False, emission_error=False):
+def _pair_flow(*, concrete, subjects_factory=None, patch_admission=None, hook_error=False, emission_error=False,
+               extra_patches=(), options=OPTIONS, pair_seconds=600.0):
     """One pair through ``check_from_binaries`` with the production connector: the stage
     plan leaves a SAT-safety blocker and a SAT witness (an unconditional UNKNOWN)."""
     from scripts.function_tracer_pcode.authority.decision.canonical_result import (
@@ -627,7 +628,7 @@ def _pair_flow(*, concrete, subjects_factory=None, patch_admission=None, hook_er
 
     checker = _new_checker(_connector())
     if concrete:
-        checker.concrete_replay = OPTIONS
+        checker.concrete_replay = options
         checker.concrete_replay_subjects = subjects_factory or _factory(Fixed(_clean(13)), Fixed(_clean(14)))
     seen = {}
     original = production_boundary._concrete_pre_seal
@@ -667,6 +668,7 @@ def _pair_flow(*, concrete, subjects_factory=None, patch_admission=None, hook_er
             return original_append(self, batch, commit_callback)
 
         stack.append(patch.object(EventRecorder, "append_many", append_many))
+    stack.extend(extra_patches)
     for item in stack:
         item.start()
     try:
@@ -674,7 +676,7 @@ def _pair_flow(*, concrete, subjects_factory=None, patch_admission=None, hook_er
             program1=MockProgram(name="binary1.exe", architecture="x86:LE:64:default"),
             program2=MockProgram(name="binary2.exe", architecture="x86:LE:64:default"),
             function_name1="func1", function_name2="func2", decompile_timeout=60,
-            analysis_deadline=DeadlinePolicy(600.0),
+            analysis_deadline=DeadlinePolicy(pair_seconds),
         )
     finally:
         for item in reversed(stack):
@@ -755,6 +757,93 @@ def test_a_failing_r_leaves_the_production_decision_unchanged(variant):
         assert producer["event"]["failure"].startswith("emission_failed")
     if variant in ("record_intent_raises", "subjects_raise"):
         assert producer["stop"] == "failed" and producer["artifact_digest"] is None
+
+
+def _rebinding_patches(variant):
+    from scripts.function_tracer_pcode.authority.lifecycle.pilot import ProductionDualWritePilotSession
+    from scripts.function_tracer_pcode.authority.lifecycle.stream import EventRecorder
+
+    if variant == "rebinding_refused":
+        # the solver evidence could not move onto the stream with the record (any reason of the rule)
+        return [patch.object(ProductionDualWritePilotSession, "execution_evidence_rebinding_refusal",
+                             lambda self, *a: "record events changed the lifecycle projection (q_open_base_digest)")]
+    # the candidate stream cannot even be built or replayed
+    return [patch.object(EventRecorder, "continue_from_prefix", classmethod(_raise(RuntimeError("candidate"))))]
+
+
+def _spin_past_rs_deadline(*_a, **_k):
+    inner = active_deadline()
+    end = time.monotonic() + 1.0
+    while time.monotonic() < end and inner.remaining_seconds() > 0:
+        pass
+    checkpoint("inside_r")   # past R's own budget: R's deadline trips, never the pair's
+    raise AssertionError("unreachable")
+
+
+@pytest.mark.wall_clock
+@pytest.mark.parametrize("variant", ["rs_deadline", "no_budget", "reserve_takes_the_budget"])
+def test_rs_deadline_and_reserve_leave_the_production_decision_unchanged(variant):
+    """The deadline paths on the production path: R's own deadline trips inside R, the pair's
+    deadline leaves no more than the reserve's floor, the reserve leaves no budget."""
+    baseline, base_payload, _, _, _ = _pair_flow(concrete=False, pair_seconds={
+        "rs_deadline": 600.0, "no_budget": 20.0, "reserve_takes_the_budget": 35.0}[variant])
+    kw = {
+        "rs_deadline": dict(subjects_factory=_spin_past_rs_deadline,
+                            options=SimpleNamespace(budget_seconds=0.05, step_limit=1000)),
+        "no_budget": dict(pair_seconds=20.0),
+        "reserve_takes_the_budget": dict(pair_seconds=35.0, extra_patches=[
+            patch.object(producer_module, "finalize_reserve_seconds", lambda _measured: 1e9)]),   # the reserve takes it all
+    }[variant]
+    result, payload, events, _, session = _pair_flow(concrete=True, **kw)
+    assert _decision_surface(result, payload) == _decision_surface(baseline, base_payload)
+    assert result.conditional_outcome is None and session.domain_signal_error_kinds == []
+    producer = payload["diagnostics"]["concrete_producer"]
+    if variant == "rs_deadline":
+        assert producer["stop"] == "stopped_by_limitation" and _records(events) == []
+    elif variant == "no_budget":
+        assert producer["activation"] == "no_budget" and _records(events) == []
+    else:
+        assert producer["stop"] == "budget_exhausted" and producer["event"]["published"] is True
+        (event,) = _records(events)
+        assert event.authority_payload.outcome == "NO_EVIDENCE"
+
+
+@pytest.mark.wall_clock
+@pytest.mark.parametrize("variant", ["rebinding_refused", "candidate_fails"])
+def test_a_record_the_solver_evidence_cannot_follow_is_never_published(variant):
+    """The rebinding rule is checked on the candidate stream before R's record is published:
+    a refusal (or a failure of the check) is R's record, and the seal, the rebinding and the
+    decision never fail because of R (the containment of E3 holds after the publication too)."""
+    baseline, base_payload, _, _, _ = _pair_flow(concrete=False)
+    result, payload, events, _, session = _pair_flow(concrete=True, extra_patches=_rebinding_patches(variant))
+    assert _decision_surface(result, payload) == _decision_surface(baseline, base_payload)
+    assert _records(events) == [] and result.conditional_outcome is None
+    assert session.domain_signal_error_kinds == []
+    producer = payload["diagnostics"]["concrete_producer"]
+    assert producer["artifact_digest"] is not None and producer["event"]["published"] is False
+    expected = "rebinding_refused:record events changed" if variant == "rebinding_refused" else "emission_failed:RuntimeError"
+    assert producer["event"]["failure"].startswith(expected)
+
+
+@pytest.mark.wall_clock
+def test_finish_reuses_the_replay_the_publication_checked():
+    from scripts.function_tracer_pcode.authority.lifecycle import pilot as pilot_module
+
+    seen = {}
+    original = pilot_module.PreSealContext.emit_records
+
+    def emit_records(self, intents):
+        published = original(self, intents)
+        seen["checked"] = self.final_reduction
+        return published
+
+    result, _payload, events, _, _ = _pair_flow(
+        concrete=True, extra_patches=[patch.object(pilot_module.PreSealContext, "emit_records", emit_records)])
+    (event,) = _records(events)
+    evidence = result._canonical_finalization_context[0]
+    # the decision is made on the replay checked before the publication (no further replay)
+    assert evidence.pilot_result.reduction is seen["checked"]
+    assert seen["checked"].snapshot.event_stream_authority_digest == event.authority_digest
 
 
 # ------------------------------------------- Scope 9: argument vectors with their origin
