@@ -1295,9 +1295,8 @@ class ProductionDualWritePilotSession:
         final = final_reduction.projection
         prefix = tuple(sorted(selection_stream.events, key=lambda item: item.header.sequence_number))
         events = tuple(sorted(final_stream.events, key=lambda item: item.header.sequence_number))
-        if tuple(event.authority_digest for event in events[:len(prefix)]) != tuple(
-            event.authority_digest for event in prefix
-        ):
+        # exact comparison of the recorded events (not of their digests)
+        if events[:len(prefix)] != prefix:
             return "the sealed stream does not extend the terminal selection stream"
         if any(
             event.header.event_type is not EventType.CONCRETE_EVIDENCE_RECORDED
@@ -1814,11 +1813,9 @@ class PreSealContext:
         # this check (or of the replay) is the producer's (its boundary records it).
         self.emission_failure = "emission_failed"
         prefix = session.recorder.prefix_view()
-        if tuple(event.authority_digest for event in prefix.events) != tuple(
-            event.authority_digest for event in sorted(
-                self._prefix_stream.events, key=lambda item: item.header.sequence_number
-            )
-        ):
+        if tuple(prefix.events) != tuple(sorted(
+            self._prefix_stream.events, key=lambda item: item.header.sequence_number
+        )):
             self.emission_failure = "rebinding_refused:the stream moved after the terminal selection"
             return False
         candidate_recorder = EventRecorder.continue_from_prefix(prefix)
