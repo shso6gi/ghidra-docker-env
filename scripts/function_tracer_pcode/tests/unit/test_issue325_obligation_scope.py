@@ -134,9 +134,10 @@ def _evaluate(rows, evidence, registry):
 
 @pytest.fixture
 def mapped_targets(monkeypatch):
-    """Map every row onto both sides' return slot (E1 maps none; E4 adds the mapping)."""
+    """Map every declared row onto both sides' return slot (a declaration without a
+    target scope maps none; E4's ``PAIR_WIDE`` maps every target)."""
     monkeypatch.setattr(
-        scope_module, "row_fact_targets", lambda row: frozenset({LEFT_RETURN, RIGHT_RETURN}),
+        scope_module, "declaration_fact_targets", lambda declaration: frozenset({LEFT_RETURN, RIGHT_RETURN}),
     )
 
 
@@ -165,7 +166,7 @@ def test_guards_disjoint_from_the_reliance_spare(mapped_targets):
 
 
 def test_the_same_kind_on_a_target_outside_the_row_does_not_intersect(monkeypatch):
-    monkeypatch.setattr(scope_module, "row_fact_targets", lambda row: frozenset({RIGHT_RETURN}))
+    monkeypatch.setattr(scope_module, "declaration_fact_targets", lambda declaration: frozenset({RIGHT_RETURN}))
     record = _evaluate(
         [_row(0)], [_concrete(_narrow(_leaf(FactKind.RETURN_LOCATION, LEFT_RETURN)))],
         _registry(reason_a={FactKind.RETURN_LOCATION}),
@@ -174,8 +175,9 @@ def test_the_same_kind_on_a_target_outside_the_row_does_not_intersect(monkeypatc
 
 
 def test_a_row_whose_target_cannot_be_mapped_blocks():
-    # the production mapping (E1) maps no row
-    assert scope_module.row_fact_targets(_row(0)) is None
+    # a declaration without a target scope maps no row
+    declaration = GuardDeclaration("reason_a", frozenset({FactKind.LOOP_SUMMARY_VALIDITY}), basis="test")
+    assert scope_module.declaration_fact_targets(declaration) is None
     record = _evaluate(
         [_row(0)], [_concrete(_narrow(_leaf(FactKind.RETURN_LOCATION, LEFT_RETURN)))],
         _registry(reason_a={FactKind.LOOP_SUMMARY_VALIDITY}),
