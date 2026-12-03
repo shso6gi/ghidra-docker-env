@@ -486,9 +486,14 @@ every pair's own record matches its tree's manifest and that the pair status and
 result JSON agree (exit 5 otherwise), and reports main and conditional transitions, Eq
 false `NOT_EQ`, Neq / Neq-Core / ground-truth detection, concrete differences (pairs,
 function pairs, witnesses), confirmed pairs held at conditional `UNKNOWN` per remaining
-reason, why a replay established nothing, and the cost against the baseline. A
-conditional `NOT_EQ` is never counted as a `NOT_EQ`. The formal OFF / ON procedure is
-in `eval/README.md`.
+reason, the active rows a confirmed difference was not blocked by (`spared`: judged
+non-applicable under the guard declarations of `authority/decision/obligation_scope.py`,
+Issue #325), why a replay established nothing, and the cost against the baseline. What
+blocked or spared a difference is read from the pair's own `conditional_obligation_scope`
+record and, when the record names the production guard registry, rebuilt with the
+authority's rule; the record, the rebuild and the conditional verdict must agree (exit 5
+otherwise). A conditional `NOT_EQ` is never counted as a `NOT_EQ`. The formal OFF / ON
+procedure is in `eval/README.md`.
 
 ### Measurement subset
 

@@ -279,10 +279,38 @@ class SealedGuardRegistry:
         }
 
 
-#: The production declarations.  Issue #325 E1 adds **none**: every reason
-#: guards every fact.  E4 adds one domain per commit, each with the evidence
-#: the Issue's Must lists.
-PRODUCTION_GUARD_DECLARATIONS: Tuple[GuardDeclaration, ...] = ()
+#: Where the evidence of a SAT-safety declaration lives (Issue #325 Must: the
+#: guaranteed fact, the boundary, a representative pair, the metamorphic layer).
+_SAT_SAFETY_DECLARATION_BASIS = (
+    "E4 C2 (AC11, replaces the C2 concrete discharge list): the three SAT-safety obligations guarantee "
+    "that the symbolic counterexample's SMT model is a real behaviour (proof.sat_safety_resolution: "
+    "replay of the witness, safety of the analysis it was drawn from, the case partition); a concrete "
+    "difference is two runs of the binaries and reads no SMT model (the witness is only an input choice). "
+    "Boundary: tests/unit/test_issue325_e4_scope_mechanism.py (no production code creates an "
+    "SMT_MODEL_REALIZABILITY handle). Representative pair: tests/fixtures/pcode_concrete/"
+    "loopmult10_foo_N_B10_O_B10. Metamorphic: tests/unit/test_issue325_e4_concrete_metamorphic.py "
+    "(the SAT-safety producer reaches the evidence only through the choice of analysis, which the "
+    "reliance records). counterexample_replay_unproven has no natural representative pair; it is "
+    "declared because AC11 reproduces the C2 contract for all three, and the metamorphic replay that "
+    "turns every blocker into the replay type backs it."
+)
+
+#: The production declarations (Issue #325 E4; one domain per commit, each with
+#: the evidence the Issue's Must lists).  A reason without a declaration guards
+#: every fact.
+PRODUCTION_GUARD_DECLARATIONS: Tuple[GuardDeclaration, ...] = tuple(
+    GuardDeclaration(
+        reason_id,
+        frozenset({FactKind.SMT_MODEL_REALIZABILITY}),
+        basis=_SAT_SAFETY_DECLARATION_BASIS,
+        target_scope=GuardTargetScope.PAIR_WIDE,
+    )
+    for reason_id in (
+        "counterexample_analysis_safety_unproven",
+        "counterexample_partition_replay_ambiguous",
+        "counterexample_replay_unproven",
+    )
+)
 
 #: The sealed reason registries whose ids a declaration may name
 #: (``module:attribute``).  A unit test pins this list against every

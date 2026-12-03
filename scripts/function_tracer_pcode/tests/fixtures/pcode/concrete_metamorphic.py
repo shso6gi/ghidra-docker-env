@@ -321,6 +321,7 @@ def run(case_dir: Path, *, case_id: str, perturbation: str, pin: Optional[List[i
             for row in payload.get("c_active_base") or () if isinstance(row, Mapping)
         ],
         "conditional_obligation_scope": payload.get("conditional_obligation_scope"),
+        "lane": (payload.get("diagnostics") or {}).get("conditional_lane"),
         "production_evidence": None if core is None else {
             "core": comparable_core(core), "input_values": list((core.get("difference") or {}).get("input", {}).get("values") or ()),
         },

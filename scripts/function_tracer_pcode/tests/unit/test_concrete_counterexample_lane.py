@@ -3,8 +3,8 @@
 
 The executors are stand-ins answering with given ``ExecutionResult`` s (the
 real executor's facts are pinned by ``test_concrete_*`` and the recorded
-traces); the proof, the discharge rule, the receipts and the conditional
-decision are the production ones.
+traces); the proof, the scope rule (Issue #325 E4: guard declarations, no
+discharge), the receipts and the conditional decision are the production ones.
 """
 import json
 from types import SimpleNamespace
@@ -13,9 +13,8 @@ import pytest
 
 from scripts.function_tracer_pcode.authority.contracts import Outcome
 from scripts.function_tracer_pcode.authority.decision.conditional import ConditionalDecisiveProofKind
+from scripts.function_tracer_pcode.authority.decision.obligation_scope import ScopeBasis
 from scripts.function_tracer_pcode.authority.decision.conditional_lane import (
-    CONCRETE_DISCHARGED_REASON_IDS,
-    concrete_discharged_causes,
     issue_conditional_decision,
 )
 from scripts.function_tracer_pcode.concrete.abi import AbiId, abi_model
@@ -36,13 +35,18 @@ from scripts.function_tracer_pcode.proof.concrete_counterexample import (
     CONDITIONAL_CONCRETE_COUNTEREXAMPLE,
     ConcreteCounterexampleArtifact,
     ConcreteSubject,
+    ExecutionBasisFacts,
     formula_inputs,
     return_storage,
     run_concrete_counterexample_proof,
     solver_witnesses,
     verify_concrete_record,
 )
-from scripts.function_tracer_pcode.checker.concrete_replay import concrete_side_facts
+from scripts.function_tracer_pcode.checker.concrete_replay import (
+    EXECUTION_FACTS_PRODUCER_SITE,
+    concrete_side_facts,
+    program_fact_handles,
+)
 from scripts.function_tracer_pcode.core.fact_reliance import FactSide
 from scripts.function_tracer_pcode.tests.unit._publication import raw_function_analysis
 from scripts.function_tracer_pcode.tests.unit.test_issue20_prb3_conditional_lane import (
@@ -116,13 +120,23 @@ FACTS = {"sha256": "ab" * 32, "language_id": "AARCH64:LE:64:v8A", "compiler_spec
          "executor": "pcode-emulator-executor-v3", "ghidra": "12.0"}
 
 
-def _subjects(left, right, analyses=None):
-    # Issue #325: the proof reads each side's analysis only through the adapter's fact handles
+def _subjects(left, right, analyses=None, *, execution_basis=True):
+    # Issue #325: the proof reads each side's analysis only through the adapter's fact handles.
+    # Like the production adapter (``open_concrete_subjects``) each side names the execution
+    # basis its runs rest on, so the evidence's reliance is a recorded closure (Issue #336);
+    # ``execution_basis=False`` leaves it out (the evidence then relies on every fact).
     analysis1, analysis2 = analyses or (_analysis(), _analysis(0x2000))
-    return (ConcreteSubject(left, ARM, 0x1000, _locate, FACTS,
-                            concrete_side_facts(analysis1, FactSide.LEFT)),
-            ConcreteSubject(right, ARM, 0x2000, _locate, dict(FACTS, sha256="cd" * 32),
-                            concrete_side_facts(analysis2, FactSide.RIGHT)))
+    subjects = []
+    for executor, entry, facts, analysis, side in (
+        (left, 0x1000, FACTS, analysis1, FactSide.LEFT),
+        (right, 0x2000, dict(FACTS, sha256="cd" * 32), analysis2, FactSide.RIGHT),
+    ):
+        execution = program_fact_handles(facts, ARM, side, EXECUTION_FACTS_PRODUCER_SITE) if execution_basis else None
+        subjects.append(ConcreteSubject(
+            executor, ARM, entry, _locate, facts, concrete_side_facts(analysis, side, execution),
+            execution_facts=None if execution is None else ExecutionBasisFacts(execution),
+        ))
+    return tuple(subjects)
 
 
 def _params(analysis):
@@ -283,12 +297,18 @@ def _concrete_lane(result, projection, left, right, analyses=None, *, deadline=6
 
 @pytest.mark.wall_clock   # the lane reads the analysis deadline (Issue #239)
 
-def test_a_confirmed_replay_discharges_only_the_sat_safety_causes_and_gives_conditional_not_eq():
+def test_a_confirmed_replay_is_not_blocked_by_the_sat_safety_causes_and_gives_conditional_not_eq():
     projection, result = _sat_pair(SAT_REASON, "counterexample_replay_unproven")
     diagnostics = _concrete_lane(result, projection, Fixed(_clean(13)), Fixed(_clean(14)))
     assert diagnostics["conditional_lane"] == "issued" and diagnostics["conditional_outcome"] == "NOT_EQ"
     assert diagnostics["concrete_proof_kind"] == CONDITIONAL_CONCRETE_COUNTEREXAMPLE
-    assert diagnostics["discharged_cause_count"] == 2
+    # Issue #325 E4: nothing is discharged; the SAT-safety rows stay in the lane's projection
+    # and are judged DISJOINT for the concrete evidence (their declared guards)
+    assert diagnostics["discharged_cause_count"] == 0
+    scope = result.conditional_obligation_scope
+    assert scope.lifecycle_projection_digest == projection.lifecycle_projection_digest
+    assert [cause.bases for cause in scope.causes] == [(ScopeBasis.DISJOINT,), (ScopeBasis.DISJOINT,)]
+    assert all(cause.guards_declared for cause in scope.causes)
     # Issue #336: the issued record is in the result's column; the diagnostics name it
     column = result.conditional_concrete_evidence.payload()
     assert diagnostics["concrete_replay"]["evidence"] == {
@@ -318,13 +338,9 @@ def test_a_confirmed_replay_does_not_discharge_other_blockers(effect):
     result.solver_results = SimpleNamespace(results=[SimpleNamespace(status=SolverStatus.SAT, model=dict(WITNESS))])
     diagnostics = _concrete_lane(result, projection, Fixed(_clean(13)), Fixed(_clean(14)))
     assert diagnostics["conditional_outcome"] == "UNKNOWN"
-    assert diagnostics["discharged_cause_count"] == 1
-    artifact = _proof(Fixed(_clean(13)), Fixed(_clean(14)))
-    assert concrete_discharged_causes(projection, artifact=artifact) == frozenset({("occ-0", "cause-0")})
-    assert CONCRETE_DISCHARGED_REASON_IDS == {
-        "counterexample_analysis_safety_unproven", "counterexample_replay_unproven",
-        "counterexample_partition_replay_ambiguous",
-    }
+    assert diagnostics["discharged_cause_count"] == 0
+    bases = {cause.cause_id: cause.bases for cause in result.conditional_obligation_scope.causes}
+    assert bases == {"cause-0": (ScopeBasis.DISJOINT,), "cause-1": (ScopeBasis.GUARDS_UNDECLARED,)}
 @pytest.mark.wall_clock   # the lane reads the analysis deadline (Issue #239)
 
 def test_an_unconfirmed_replay_issues_no_column_and_keeps_its_record():

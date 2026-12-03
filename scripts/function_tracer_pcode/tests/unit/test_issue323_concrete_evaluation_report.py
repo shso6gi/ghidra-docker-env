@@ -6,6 +6,12 @@ publication manifest, ``<sample>/<function>/<function>_<pair>.pair-status.json``
 and the pair log with the result JSON block -- so the report reads it through
 the same readers as a real run.  The counts asserted here fix how each section
 counts, including what it does with missing and unreadable records.
+
+A confirmed pair with a conditional column carries what production writes for it
+(Issue #325 E4): the evidence record in ``conditional_concrete_evidence`` and the
+obligation-scope record the authority's rule produced, either under the
+production guard registry or as a tree before E4 wrote it (the SAT-safety rows
+removed from the lane's projection, no declaration).
 """
 from __future__ import annotations
 
@@ -15,7 +21,31 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
+from scripts.function_tracer_pcode.authority.contracts import CActiveBaseRow
+from scripts.function_tracer_pcode.authority.decision.obligation_scope import (
+    Lane,
+    SealedGuardRegistry,
+    evaluate_obligation_scope,
+    production_guard_registry,
+    scoped_evidence,
+)
+from scripts.function_tracer_pcode.core.fact_reliance import (
+    FactHandle,
+    FactKind,
+    FactProvenance,
+    FactSide,
+    FactSlot,
+    FactTarget,
+    ReliesOn,
+)
 from scripts.function_tracer_pcode.proof.concrete_counterexample import _digest
+from scripts.function_tracer_pcode.proof.concrete_evidence import (
+    CONCRETE_EVIDENCE_SCHEMA,
+    CORE_MEMBERS,
+    DIFFERENCE_MEMBERS,
+    ConcreteDisequivalenceEvidence,
+)
+from scripts.function_tracer_pcode.proof.sat_safety_resolution import SAT_SAFETY_TYPED_REASON_IDS
 from scripts.function_tracer_pcode.reporting import concrete_evaluation as ce
 
 SHA_A = "a" * 64
@@ -58,7 +88,8 @@ def _setting(on: bool) -> Dict[str, Any]:
     }
 
 
-def _concrete(confirmed: bool, replays: List[Dict[str, Any]], reasons=None, plan="OK") -> Dict[str, Any]:
+def _concrete(confirmed: bool, replays: List[Dict[str, Any]], reasons=None, plan="OK",
+              evidence: Optional[ConcreteDisequivalenceEvidence] = None) -> Dict[str, Any]:
     payload = {
         "adapter": "concrete-counterexample-proof-v1",
         "proof_kind": "CONDITIONAL_CONCRETE_COUNTEREXAMPLE" if confirmed else None,
@@ -66,8 +97,52 @@ def _concrete(confirmed: bool, replays: List[Dict[str, Any]], reasons=None, plan
         "replays": replays, "confirmed": 0 if confirmed else None, "programs": [],
         "non_decisive_reasons": [] if confirmed else list(reasons or ["concrete_replay_not_confirmed"]),
     }
-    return {"artifact_payload": payload, "artifact_digest": _digest(payload), "premises": [],
-            "diagnostics": {"seconds": 0.5, "replayed": len(replays)}}
+    if evidence is not None:
+        payload["evidence_record_digest"] = evidence.record_digest
+    record = {"artifact_payload": payload, "artifact_digest": _digest(payload), "premises": [],
+              "diagnostics": {"seconds": 0.5, "replayed": len(replays)}}
+    if evidence is not None:
+        record["evidence"] = {"column": "conditional_concrete_evidence", "record_digest": evidence.record_digest}
+    return record
+
+
+def _reliance() -> ReliesOn:
+    """A recorded closure like a production concrete difference's (execution basis and input surface)."""
+    handles = []
+    for side in (FactSide.LEFT, FactSide.RIGHT):
+        for kind, slot in ((FactKind.PROGRAM_IMAGE, FactSlot.PROGRAM), (FactKind.ABI_MODEL, FactSlot.FUNCTION),
+                           (FactKind.PARAMETER_STORAGE, FactSlot.PARAMETERS), (FactKind.RETURN_LOCATION, FactSlot.RETURN)):
+            handles.append(FactHandle(kind, FactTarget(side, slot),
+                                      provenance=FactProvenance.leaf(producer_site="test", origin="leaf")))
+    return ReliesOn.closure_of(handles)
+
+
+def _evidence(reliance: ReliesOn, origin: str = "smt_witness") -> ConcreteDisequivalenceEvidence:
+    core: Dict[str, Any] = {member: {} for member in CORE_MEMBERS}
+    core["schema"] = CONCRETE_EVIDENCE_SCHEMA
+    core["difference"] = {member: None for member in DIFFERENCE_MEMBERS}
+    core["difference"]["input"] = {"origin": origin}
+    core["reliance"] = {**reliance.to_json(), "digest": reliance.digest, "annotations": []}
+    return ConcreteDisequivalenceEvidence.create(core, reliance=reliance, result_occurrence_id="occ")
+
+
+def _scope_record(rows, reliance: ReliesOn, scope: str) -> Dict[str, Any]:
+    """The conditional obligation-scope record the authority writes for a concrete difference:
+    ``production`` (the production guard registry, no discharge) or ``pre_e4`` (the C2 lane:
+    SAT-safety rows removed from the projection, no declaration)."""
+    active = [CActiveBaseRow("occ", row["occurrence_id"], row["cause_id"], row["reason_id"], "d",
+                             row["decision_effect"], "t") for row in rows]
+    if scope == "pre_e4":
+        active = [row for row in active if row.reason_id not in SAT_SAFETY_TYPED_REASON_IDS]
+        registry = SealedGuardRegistry.build(())
+    else:
+        registry = production_guard_registry()
+    record = evaluate_obligation_scope(
+        lane=Lane.CONDITIONAL, result_occurrence_id="occ", lifecycle_projection_digest="projection",
+        rows=active, evidence=[scoped_evidence("CONDITIONAL_CONCRETE_COUNTEREXAMPLE", "e", relies_on=reliance)],
+        registry=registry,
+    )
+    return json.loads(json.dumps(record.to_json()))
 
 
 def _replay(status: str, reason: str, digest: str = "w1") -> Dict[str, Any]:
@@ -94,7 +169,19 @@ class TreeBuilder:
              conditional: Optional[str] = None, lane: Optional[Dict[str, Any]] = None,
              rows=(), payload: bool = True, setting: Optional[Dict[str, Any]] = None,
              shas=(SHA_A, SHA_B), payload_conditional: Any = "same", premise_kinds=None,
+             scope: Optional[str] = "production", scope_record: Optional[Dict[str, Any]] = None,
              ) -> None:
+        concrete = (lane or {}).get("concrete_replay")
+        confirmed = bool(((concrete or {}).get("artifact_payload") or {}).get("proof_kind"))
+        evidence = None
+        if confirmed and conditional is not None and scope is not None:
+            # an issued concrete column: the evidence record and its scope record
+            reliance = _reliance()
+            evidence = _evidence(reliance)
+            lane = dict(lane, concrete_replay=_concrete(
+                True, concrete["artifact_payload"]["replays"], evidence=evidence))
+            if scope_record is None:
+                scope_record = _scope_record(rows, reliance, scope)
         directory = self.root / sample / function
         directory.mkdir(parents=True, exist_ok=True)
         stem = f"{function}_{left}_{right}"
@@ -128,6 +215,10 @@ class TreeBuilder:
             }
             if lane is not None:
                 result["diagnostics"]["conditional_lane"] = lane
+            if evidence is not None:
+                result["conditional_concrete_evidence"] = dict(evidence.to_json())
+            if scope_record is not None:
+                result["conditional_obligation_scope"] = scope_record
             log += ("=== EQUIVALENCE_RESULT_JSON_BEGIN ===\n" + json.dumps(result)
                     + "\n=== EQUIVALENCE_RESULT_JSON_END ===\n")
         (directory / f"{stem}.log").write_text(log)
@@ -150,9 +241,15 @@ def _lane(concrete=None, **extra) -> Dict[str, Any]:
     return lane
 
 
-def _populate(builder: TreeBuilder) -> None:
+def _populate(builder: TreeBuilder, scope: str = "production") -> None:
     """One pair per situation the report has to tell apart."""
     on = builder.on
+    pair = builder.pair
+
+    def scoped(*args, **kwargs):
+        return pair(*args, scope=scope, **kwargs)
+
+    builder = type("Scoped", (), {"pair": staticmethod(scoped)})()
     confirmed = _concrete(True, [_replay("CONFIRMED", "INT")]) if on else None
     # 1. confirmed, only SAT-safety blocked -> conditional NOT_EQ
     builder.pair(NEQ_SAMPLE, "f", "N_B1", "O_B1", outcome="UNKNOWN",
@@ -258,7 +355,8 @@ def test_confirmed_pairs_held_back_are_broken_down_by_remaining_reason(trees):
     blocked = ce.build_report(*trees)["blocked"]
 
     assert blocked["pairs"] == 2 and blocked["function_pairs"] == 2
-    # blocks_equivalence rows never hold a NOT_EQ back; SAT-safety is discharged
+    # blocks_equivalence rows never hold a NOT_EQ back; SAT-safety is not applicable to a
+    # concrete difference (its declared guards; read from the scope record, not a list)
     assert blocked["per_reason"] == {
         "recurrence_proposal_validation_unproven": {
             "pairs": 2, "function_pairs": 2, "sole_remaining_reason_pairs": 1},
@@ -269,7 +367,40 @@ def test_confirmed_pairs_held_back_are_broken_down_by_remaining_reason(trees):
         "recurrence_proposal_validation_unproven": 1,
         "pure_call_semantics_unproven,recurrence_proposal_validation_unproven": 1,
     }
-    assert blocked["reconstruction"] == {"agrees": 4, "not_reconstructible": 0}
+    assert blocked["reconstruction"] == {
+        "record_agrees": 4, "record_disagrees": 0, "rebuild_agrees": 4, "rebuild_disagrees": 0,
+        "rebuild_skipped": {}, "unread": {}, "problems": {},
+    }
+    # the declarations the records were read and rebuilt under
+    registry = production_guard_registry()
+    assert blocked["scope"]["registry_digest"] == registry.digest
+    assert blocked["scope"]["record_registry_digests"] == {registry.digest: 4}
+    assert {item["reason_id"] for item in blocked["scope"]["declarations"]} == set(SAT_SAFETY_TYPED_REASON_IDS)
+    # the confirmed differences issued while SAT-safety rows were active (non-applicability)
+    spared = blocked["spared"]
+    assert spared["pairs"] == 2 and spared["function_pairs"] == 2
+    assert spared["per_reason"] == {"counterexample_analysis_safety_unproven": {
+        "pairs": 2, "causes": 2, "function_pairs": 2}}
+    assert spared["input_origins"] == {"smt_witness": 2}
+    assert spared["by_label"]["Eq"] == {"pairs": 0, "function_pairs": 0}
+
+
+def test_a_tree_written_before_e4_is_read_from_its_records_alone(tmp_path):
+    """A tree whose records name another registry (before E4: SAT-safety rows were removed
+    from the lane's projection) is read from the records without a rebuild, and gives the
+    same breakdown: no list of reasons is needed to read it."""
+    off = TreeBuilder(tmp_path / "off", "none", "0")
+    on = TreeBuilder(tmp_path / "on", "witness_replay", "60")
+    _populate(off)
+    _populate(on, scope="pre_e4")
+    report = ce.build_report(off.close(), on.close())
+    blocked = report["blocked"]
+
+    assert blocked["per_reason"]["recurrence_proposal_validation_unproven"]["pairs"] == 2
+    assert blocked["reconstruction"]["record_agrees"] == 4
+    assert blocked["reconstruction"]["rebuild_skipped"] == {"registry_differs": 4}
+    assert blocked["spared"]["pairs"] == 0      # nothing was judged: the rows were removed
+    assert ce.report_exit_code(report) == ce.EXIT_OK
 
 
 def test_the_funnel_separates_each_reason_a_pair_left_the_replay(trees):
@@ -410,20 +541,70 @@ def test_a_tampered_replay_record_fails_its_digest(tmp_path):
     assert report["integrity"]["treatment"]["failures"] == {"concrete_artifact_digest": 1}
 
 
-def test_a_reconstruction_that_contradicts_the_verdict_fails(tmp_path):
+def _with_extra_pair(tmp_path, **kwargs):
     off = TreeBuilder(tmp_path / "off", "none", "0")
     on = TreeBuilder(tmp_path / "on", "witness_replay", "60")
     _populate(off)
     _populate(on)
     off.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", lane=_lane())
-    # NOT_EQ issued although a blocking row the concrete proof does not discharge remains
-    on.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", conditional="NOT_EQ",
-            lane=_lane(_concrete(True, [_replay("CONFIRMED", "INT")]), conditional_lane="issued"),
-            rows=[_row("pure_call_semantics_unproven")])
-    report = ce.build_report(off.close(), on.close())
+    on.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN",
+            lane=_lane(_concrete(True, [_replay("CONFIRMED", "INT")]), conditional_lane="issued"), **kwargs)
+    return ce.build_report(off.close(), on.close())
 
-    assert report["blocked"]["reconstruction"]["disagrees"] == 1
+
+def test_a_record_that_contradicts_the_verdict_fails(tmp_path):
+    # NOT_EQ issued although the record says an undeclared row blocks the concrete difference
+    report = _with_extra_pair(tmp_path, conditional="NOT_EQ", rows=[_row("pure_call_semantics_unproven")])
+
+    assert report["blocked"]["reconstruction"]["record_disagrees"] == 1
     assert ce.report_exit_code(report) == ce.EXIT_INTEGRITY
+
+
+def test_a_record_its_rebuild_contradicts_fails(tmp_path):
+    # the record spares an undeclared row (DISJOINT) and the verdict follows it: the record is
+    # self-consistent, the rule rebuilt from the rows and the reliance is not
+    rows = [_row("pure_call_semantics_unproven")]
+    record = _scope_record(rows, _reliance(), "production")
+    record["causes"][0]["bases"] = ["DISJOINT"]
+    record["evidence"][0]["unblocked"] = True
+    report = _with_extra_pair(tmp_path, conditional="NOT_EQ", rows=rows, scope_record=record)
+
+    assert report["blocked"]["reconstruction"]["record_agrees"] == 5
+    assert report["blocked"]["reconstruction"]["rebuild_disagrees"] == 1
+    assert ce.report_exit_code(report) == ce.EXIT_INTEGRITY
+
+
+def test_a_record_naming_a_cause_the_rows_do_not_have_fails(tmp_path):
+    rows = [_row(SAT)]
+    record = _scope_record(rows, _reliance(), "production")
+    record["causes"][0]["cause_id"] = "not-a-row"
+    report = _with_extra_pair(tmp_path, conditional="NOT_EQ", rows=rows, scope_record=record)
+
+    assert report["blocked"]["reconstruction"]["problems"] == {"cause_not_in_rows": 1}
+    assert ce.report_exit_code(report) == ce.EXIT_INTEGRITY
+
+
+def test_a_pair_whose_external_lane_was_decisive_is_read_from_its_record(tmp_path):
+    # the assumption discharge is not written row by row: no rebuild, the record decides
+    report = _with_extra_pair(tmp_path, conditional="UNKNOWN", rows=[_row(SAT), _row("pure_call_semantics_unproven")])
+    assert report["blocked"]["reconstruction"]["rebuild_agrees"] == 5
+    off = TreeBuilder(tmp_path / "off2", "none", "0")
+    on = TreeBuilder(tmp_path / "on2", "witness_replay", "60")
+    off.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", lane=_lane())
+    on.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", conditional="NOT_EQ",
+            lane=_lane(_concrete(True, [_replay("CONFIRMED", "INT")]), conditional_lane="issued",
+                       proof_kind="CONDITIONAL_SAFE_COUNTEREXAMPLE"),
+            rows=[_row(SAT)])
+    blocked = ce.build_report(off.close(), on.close())["blocked"]
+    assert blocked["reconstruction"]["rebuild_skipped"] == {"external_lane_decisive": 1}
+    assert blocked["reconstruction"]["record_agrees"] == 1
+
+
+def test_a_confirmed_pair_without_a_column_is_unread_not_a_failure(tmp_path):
+    # a decisive artifact whose record was not issued (an issuance condition failed)
+    report = _with_extra_pair(tmp_path, conditional=None, rows=[_row(SAT)])
+    assert report["blocked"]["reconstruction"]["unread"] == {"no_scope_record": 1}
+    assert ce.report_exit_code(report) == ce.EXIT_OK
 
 
 def test_an_eq_difference_is_reported_as_a_false_not_eq(tmp_path):
@@ -451,7 +632,10 @@ def test_the_cli_writes_json_and_tsv_and_returns_the_exit_code(trees, tmp_path, 
     assert json.loads(out.read_text())["schema"] == ce.REPORT_SCHEMA
     rows = tsv.read_text().splitlines()
     assert len(rows) == 13  # header + 12 pairs
+    header = rows[0].split("\t")
+    assert header[13:] == ["remaining_blockers", "spared_reasons", "scope_check"]
     held = [r for r in rows if r.split("\t")[13] == "pure_call_semantics_unproven,"
             "recurrence_proposal_validation_unproven"]
     assert len(held) == 1
+    assert held[0].split("\t")[14:] == ["counterexample_analysis_safety_unproven", "record_ok/rebuilt_ok"]
     assert "COMPARABLE" in capsys.readouterr().out

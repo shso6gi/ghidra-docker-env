@@ -194,3 +194,32 @@ def test_positive_control_a_changed_parameter_storage_does_not_reproduce_the_evi
     assert any(changed)
     pinned = report["pinned"]
     assert pinned["status"] != "confirmed" or pinned["semantic_digest"] != baseline["pinned"]["semantic_digest"]
+
+
+@pytest.mark.parametrize("name", ("none", *SAT_PERTURBATIONS))
+def test_the_sat_safety_rows_are_not_applicable_to_the_concrete_difference(reports, name):
+    """E4 C2 (AC11): the SAT-safety rows stay in the lane's projection and are judged
+    ``DISJOINT`` for the concrete difference (their declared guards), whichever SAT-safety
+    type the producer emitted; nothing is discharged."""
+    from scripts.function_tracer_pcode.authority.decision.obligation_scope import production_guard_registry
+
+    report = reports[name]
+    scope = report["conditional_obligation_scope"]
+    assert scope["guard_registry_digest"] == production_guard_registry().digest
+    assert scope["row_count"] == len(report["active_rows"])        # no row left the projection
+    index = [item["proof_kind"] for item in scope["evidence"]].index("CONDITIONAL_CONCRETE_COUNTEREXAMPLE")
+    assert scope["evidence"][index]["unblocked"] is True
+    reasons = {row["cause_id"]: row["reason_id"] for row in report["active_rows"]}
+    sat = [cause for cause in scope["causes"] if reasons[cause["cause_id"]] in _sat_reason_ids()]
+    assert sat and len(sat) == len({row["cause_id"] for row in report["active_rows"]
+                                    if row["reason_id"] in _sat_reason_ids()})
+    for cause in sat:
+        assert cause["bases"][index] == "DISJOINT" and cause["guards_declared"] is True
+    lane = report.get("lane") or {}
+    assert lane.get("discharged_cause_count", 0) == 0
+
+
+def _sat_reason_ids():
+    from scripts.function_tracer_pcode.proof.sat_safety_resolution import SAT_SAFETY_TYPED_REASON_IDS
+
+    return SAT_SAFETY_TYPED_REASON_IDS
