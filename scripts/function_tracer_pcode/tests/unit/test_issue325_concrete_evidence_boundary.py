@@ -193,7 +193,8 @@ def test_iii_the_adapter_records_an_unknown_provenance():
 def test_iii_a_concrete_evidence_relies_on_every_fact_until_its_provenance_is_recorded():
     from scripts.function_tracer_pcode.tests.unit.test_concrete_counterexample_lane import Fixed, _subjects
 
-    reliance = subject_reliance(_subjects(Fixed(), Fixed()))
+    # a side that names no execution basis (Issue #336 records it in production)
+    reliance = subject_reliance(_subjects(Fixed(), Fixed(), execution_basis=False))
     assert reliance.basis is RelianceBasis.UNKNOWN_PROVENANCE
     assert {ref.kind for ref in reliance.refs} == {
         FactKind.PARAMETER_STORAGE, FactKind.RETURN_LOCATION, FactKind.RETURN_VALUE_CLASS,
@@ -205,21 +206,30 @@ def test_iii_a_concrete_evidence_relies_on_every_fact_until_its_provenance_is_re
 # ------------------------------------------------------------- AC 8: serialized
 
 
-def _check_record(record, receipt, relation_rows, lane):
+def _check_record(record, receipt, relation_rows, lane, *, bound=False):
+    from scripts.function_tracer_pcode.authority.decision.obligation_scope import production_guard_registry
+
+    registry = production_guard_registry()
     assert record["schema"] == "obligation-scope-v1" and record["lane"] == lane
     assert record["result_occurrence_id"] == receipt["result_occurrence_id"]
     assert record["lifecycle_projection_digest"] == receipt["lifecycle_projection_digest"]
+    assert record["guard_registry_digest"] == registry.digest
     body = {key: value for key, value in record.items() if key != "record_digest"}
     assert record["record_digest"] == authority_digest(body)
-    assert record["bound_to_receipt"] is False
+    # bound to the receipt exactly when some evidence relies on a recorded closure
+    assert record["bound_to_receipt"] is bound
+    assert bound is any(item["relies_on_basis"] == "CLOSURE" for item in record["evidence"])
     if relation_rows is not None:
         assert record["row_count"] == len(relation_rows)
         assert record["rows_digest"] == authority_digest(
             [[row["occurrence_id"], row["cause_id"]] for row in relation_rows]
         )
         assert {cause["cause_id"] for cause in record["causes"]} == {row["cause_id"] for row in relation_rows}
+        reasons = {row["cause_id"]: row["reason_id"] for row in relation_rows}
+        for cause in record["causes"]:
+            # Issue #325 E4: a cause is declared exactly when its reason has a production declaration
+            assert cause["guards_declared"] is (registry.guards_for(reasons[cause["cause_id"]]) is not None)
     for cause in record["causes"]:
-        assert cause["guards_declared"] is False
         assert len(cause["bases"]) == len(record["evidence"])
 
 
@@ -271,11 +281,16 @@ def test_the_conditional_scope_reaches_the_payload_and_shows_the_concrete_relian
     attach_conditional_decision(real, result.conditional_decision_receipt, result.conditional_obligation_scope)
     payload = json.loads(json.dumps(real.to_dict()))
     record = payload["conditional_obligation_scope"]
-    _check_record(record, payload["conditional_decision_receipt"], None, "CONDITIONAL")
-    # the SAT-safety rows were discharged by the lane before the scope was evaluated
-    assert record["row_count"] == 0 and record["causes"] == []
+    rows = [{"occurrence_id": row.occurrence_id, "cause_id": row.cause_id, "reason_id": row.reason_id}
+            for row in projection.c_active_base]
+    _check_record(record, payload["conditional_decision_receipt"], rows, "CONDITIONAL", bound=True)
+    # Issue #325 E4: the SAT-safety rows stay in the lane's projection (nothing is discharged) and
+    # are judged DISJOINT for the concrete difference, whose reliance is a recorded closure
+    assert record["row_count"] == 2
+    assert [cause["bases"] for cause in record["causes"]] == [["DISJOINT"], ["DISJOINT"]]
+    assert all(cause["guards_declared"] for cause in record["causes"])
     (evidence,) = record["evidence"]
     assert evidence["proof_kind"] == "CONDITIONAL_CONCRETE_COUNTEREXAMPLE"
-    assert evidence["relies_on_basis"] == "UNKNOWN_PROVENANCE" and evidence["unblocked"] is True
+    assert evidence["relies_on_basis"] == "CLOSURE" and evidence["unblocked"] is True
     unconditional = payload["obligation_scope"] if "obligation_scope" in payload else None
     assert unconditional is None  # the test result was not finalized through the lifecycle

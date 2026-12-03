@@ -519,7 +519,8 @@ from scripts.function_tracer_pcode.tests.unit.test_concrete_counterexample_lane 
 
 
 def _with_permits(left, right):
-    base = _subjects(left, right)
+    # no execution basis: what a confirmation adds to the closure is the permit facts alone
+    base = _subjects(left, right, execution_basis=False)
     return tuple(
         ConcreteSubject(s.executor, s.abi, s.entry_address, s.locate, s.facts, s.side_facts, None,
                         monitor_permit_facts(s.facts, s.abi, side))

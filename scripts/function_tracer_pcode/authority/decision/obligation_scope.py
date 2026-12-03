@@ -15,12 +15,15 @@ it to what the evidence relies on:
 * ``relies_on(E)`` is the closure of the facts E depended on
   (``core.fact_reliance.ReliesOn``).  SMT evidence relies on every fact by
   rule; evidence whose provenance is not fully recorded relies on every fact.
-* A row whose target cannot be mapped onto the evidence's fact targets
-  intersects.
+* A row is about the fact targets its reason's declaration maps it onto
+  (``GuardTargetScope``; ``PAIR_WIDE`` = every target of the pair).  A row
+  whose declaration maps no target blocks (``TARGET_UNMAPPED``).
 
 Every undecidable case falls on the "blocks" side (fail-closed).  With no
-declaration and no narrow reliance -- the state of every production path in
-E1 -- the evaluation reproduces the old ``decision_effect`` rule exactly.
+declaration and no narrow reliance the evaluation reproduces the old
+``decision_effect`` rule exactly.  The rule itself is one pure function
+(`judge_scope_basis`) over plain values, so a reader of a serialized result
+rebuilds a verdict with the same code the authority decided it with.
 
 What stays with each finalizer is its own adoption rule (receipt validation,
 conflicts, TIMEOUT / ERROR, the conditional lane's join and assumption set).
@@ -45,6 +48,9 @@ from scripts.function_tracer_pcode.authority.contracts import authority_digest
 from scripts.function_tracer_pcode.core.fact_reliance import (
     CONCRETE_FACT_KINDS,
     FactKind,
+    FactRef,
+    FactSide,
+    FactSlot,
     FactTarget,
     RelianceBasis,
     ReliesOn,
@@ -151,18 +157,42 @@ SCOPE_VOCABULARY_MAX_CHARS = max(
 # ---------------------------------------------------------------- guards
 
 
+class GuardTargetScope(str, Enum):
+    """Which fact targets a declared reason's rows are about (Issue #325, E4).
+
+    A declaration without a target scope has no mapping: its rows are
+    ``TARGET_UNMAPPED`` and block (fail-closed).  ``PAIR_WIDE`` maps every row
+    of the reason onto **every** fact target of the pair (both sides and the
+    pair, every slot), so guards and reliance intersect as soon as the evidence
+    relies on a guarded kind anywhere: the widest, most conservative mapping.
+    A row's own side or object never narrows it, so mistaking the side or the
+    object of a row can never spare an evidence.  Narrower scopes (per side,
+    per object) are added only with an authority-owned target mapping.
+    """
+
+    PAIR_WIDE = "PAIR_WIDE"
+
+
+#: Every fact target of a pair (3 sides x 4 slots): what ``PAIR_WIDE`` maps a row onto.
+PAIR_FACT_TARGETS: FrozenSet[FactTarget] = frozenset(
+    FactTarget(side, slot) for side in FactSide for slot in FactSlot
+)
+
+
 @dataclass(frozen=True)
 class GuardDeclaration:
     """One reason's declared guards and where the declaration's evidence lives.
 
     ``basis`` names the tests that back the declaration (Issue #325 Must: the
     producer that guarantees the fact, the boundary test, a representative
-    pair, the metamorphic test).
+    pair, the metamorphic test).  ``target_scope`` says which fact targets the
+    reason's rows are about (``None``: unmapped, the rows block).
     """
 
     reason_id: str
     guards: FrozenSet[FactKind]
     basis: str
+    target_scope: Optional[GuardTargetScope] = None
 
     def __post_init__(self) -> None:
         if type(self.reason_id) is not str or not self.reason_id:
@@ -174,6 +204,8 @@ class GuardDeclaration:
             raise TypeError("a guard declaration lists one or more exact FactKind values")
         if not guards <= CONCRETE_FACT_KINDS:
             raise ValueError("guards name concrete fact kinds (UNKNOWN_PROVENANCE is not a fact)")
+        if self.target_scope is not None and type(self.target_scope) is not GuardTargetScope:
+            raise TypeError("a guard declaration's target scope is an exact GuardTargetScope")
         object.__setattr__(self, "guards", guards)
 
     def to_json(self) -> Mapping[str, Any]:
@@ -181,6 +213,7 @@ class GuardDeclaration:
             "reason_id": self.reason_id,
             "guards": sorted(kind.value for kind in self.guards),
             "basis": self.basis,
+            "target_scope": None if self.target_scope is None else self.target_scope.value,
         }
 
 
@@ -231,14 +264,53 @@ class SealedGuardRegistry:
         declaration = self._declarations.get(reason_id)
         return None if declaration is None else declaration.guards
 
+    def declaration_for(self, reason_id: str) -> Optional[GuardDeclaration]:
+        return self._declarations.get(reason_id)
+
     def declared_reason_ids(self) -> Tuple[str, ...]:
         return tuple(self._declarations)
 
+    def to_json(self) -> Mapping[str, Any]:
+        """The declarations and the digest (what a report names a registry by)."""
 
-#: The production declarations.  Issue #325 E1 adds **none**: every reason
-#: guards every fact.  E4 adds one domain per commit, each with the evidence
-#: the Issue's Must lists.
-PRODUCTION_GUARD_DECLARATIONS: Tuple[GuardDeclaration, ...] = ()
+        return {
+            "digest": self.digest,
+            "declarations": [item.to_json() for item in self._declarations.values()],
+        }
+
+
+#: Where the evidence of a SAT-safety declaration lives (Issue #325 Must: the
+#: guaranteed fact, the boundary, a representative pair, the metamorphic layer).
+_SAT_SAFETY_DECLARATION_BASIS = (
+    "E4 C2 (AC11, replaces the C2 concrete discharge list): the three SAT-safety obligations guarantee "
+    "that the symbolic counterexample's SMT model is a real behaviour (proof.sat_safety_resolution: "
+    "replay of the witness, safety of the analysis it was drawn from, the case partition); a concrete "
+    "difference is two runs of the binaries and reads no SMT model (the witness is only an input choice). "
+    "Boundary: tests/unit/test_issue325_e4_scope_mechanism.py (no production code creates an "
+    "SMT_MODEL_REALIZABILITY handle). Representative pair: tests/fixtures/pcode_concrete/"
+    "loopmult10_foo_N_B10_O_B10. Metamorphic: tests/unit/test_issue325_e4_concrete_metamorphic.py "
+    "(the SAT-safety producer reaches the evidence only through the choice of analysis, which the "
+    "reliance records). counterexample_replay_unproven has no natural representative pair; it is "
+    "declared because AC11 reproduces the C2 contract for all three, and the metamorphic replay that "
+    "turns every blocker into the replay type backs it."
+)
+
+#: The production declarations (Issue #325 E4; one domain per commit, each with
+#: the evidence the Issue's Must lists).  A reason without a declaration guards
+#: every fact.
+PRODUCTION_GUARD_DECLARATIONS: Tuple[GuardDeclaration, ...] = tuple(
+    GuardDeclaration(
+        reason_id,
+        frozenset({FactKind.SMT_MODEL_REALIZABILITY}),
+        basis=_SAT_SAFETY_DECLARATION_BASIS,
+        target_scope=GuardTargetScope.PAIR_WIDE,
+    )
+    for reason_id in (
+        "counterexample_analysis_safety_unproven",
+        "counterexample_partition_replay_ambiguous",
+        "counterexample_replay_unproven",
+    )
+)
 
 #: The sealed reason registries whose ids a declaration may name
 #: (``module:attribute``).  A unit test pins this list against every
@@ -338,34 +410,73 @@ def scoped_evidence(
 # ---------------------------------------------------------------- evaluation
 
 
-def row_fact_targets(row: Any) -> Optional[FrozenSet[FactTarget]]:
-    """The fact targets one active row is about, or ``None`` when they cannot be mapped.
+def declaration_fact_targets(declaration: GuardDeclaration) -> Optional[FrozenSet[FactTarget]]:
+    """The fact targets the rows of a declared reason are about, or ``None`` when
+    the declaration maps none (the rows block: ``TARGET_UNMAPPED``).
 
-    Active rows carry a reason, a domain and a target kind, but no fact target
-    yet; E1 maps none of them, so every row intersects (fail-closed).  The
-    mapping is added together with the first declaration that needs it.
+    The mapping is a property of the declaration (its ``target_scope``), never of
+    one row: every row of a reason is judged the same way, so a verdict stays a
+    property of the cause.
     """
 
+    if declaration.target_scope is GuardTargetScope.PAIR_WIDE:
+        return PAIR_FACT_TARGETS
     return None
 
 
-def _judge(row: Any, evidence: ScopedEvidence, registry: SealedGuardRegistry) -> ScopeBasis:
-    if row.decision_effect not in BLOCKING_EFFECTS[evidence.side]:
+def judge_scope_basis(
+    *,
+    decision_effect: Any,
+    reason_id: Any,
+    side: DecisionSide,
+    reliance_basis: RelianceBasis,
+    refs: Iterable[FactRef],
+    registry: SealedGuardRegistry,
+) -> ScopeBasis:
+    """Why one row does or does not block one evidence (the one blocking rule).
+
+    Plain values only, so the authority's evaluation and a reader that rebuilds
+    a verdict from a serialized result (``reporting.concrete_evaluation``) run
+    the same function.  The order is the rule's: the effect, then an evidence
+    that relies on every fact, then a reason without guards, then a row without
+    a target mapping, and only then the intersection.
+    """
+
+    if decision_effect not in BLOCKING_EFFECTS[side]:
         return ScopeBasis.EFFECT_NOT_APPLICABLE
-    reliance = evidence.relies_on
-    if reliance.basis is RelianceBasis.ALL_FACTS:
+    if reliance_basis is RelianceBasis.ALL_FACTS:
         return ScopeBasis.RELIES_ON_ALL_FACTS
-    if reliance.basis is RelianceBasis.UNKNOWN_PROVENANCE:
+    if reliance_basis is not RelianceBasis.CLOSURE:
+        # UNKNOWN_PROVENANCE, or anything that is not a recorded closure
         return ScopeBasis.RELIES_ON_UNKNOWN_PROVENANCE
-    guards = registry.guards_for(row.reason_id)
-    if guards is None:
+    declaration = registry.declaration_for(reason_id) if type(reason_id) is str else None
+    if declaration is None:
         return ScopeBasis.GUARDS_UNDECLARED
-    targets = row_fact_targets(row)
+    targets = declaration_fact_targets(declaration)
     if targets is None:
         return ScopeBasis.TARGET_UNMAPPED
-    if any(ref.kind in guards and ref.target in targets for ref in reliance.refs):
+    guards = declaration.guards
+    if any(ref.kind in guards and ref.target in targets for ref in refs):
         return ScopeBasis.INTERSECTS
     return ScopeBasis.DISJOINT
+
+
+def _judge(row: Any, evidence: ScopedEvidence, registry: SealedGuardRegistry) -> ScopeBasis:
+    reliance = evidence.relies_on
+    return judge_scope_basis(
+        decision_effect=row.decision_effect,
+        reason_id=row.reason_id,
+        side=evidence.side,
+        reliance_basis=reliance.basis,
+        refs=reliance.refs,
+        registry=registry,
+    )
+
+
+def scope_basis_blocks(basis: ScopeBasis) -> bool:
+    """A basis blocks unless it is ``EFFECT_NOT_APPLICABLE`` or ``DISJOINT``."""
+
+    return basis not in _SPARING_BASES
 
 
 @dataclass(frozen=True)
@@ -382,7 +493,7 @@ class CauseScope:
     bases: Tuple[ScopeBasis, ...]
 
     def blocks(self, index: int) -> bool:
-        return self.bases[index] not in _SPARING_BASES
+        return scope_basis_blocks(self.bases[index])
 
     def to_json(self) -> Mapping[str, Any]:
         return {
@@ -523,9 +634,11 @@ __all__ = [
     "DecisionSide",
     "FAMILY_BY_PROOF_KIND",
     "GuardDeclaration",
+    "GuardTargetScope",
     "Lane",
     "MAX_SCOPE_EVIDENCE",
     "OBLIGATION_SCOPE_SCHEMA",
+    "PAIR_FACT_TARGETS",
     "ObligationScopeRecord",
     "PRODUCTION_GUARD_DECLARATIONS",
     "PRODUCTION_REASON_REGISTRIES",
@@ -537,8 +650,10 @@ __all__ = [
     "SealedGuardRegistry",
     "evaluate_obligation_scope",
     "production_guard_registry",
+    "declaration_fact_targets",
+    "judge_scope_basis",
     "production_reason_ids",
-    "row_fact_targets",
     "rows_digest",
+    "scope_basis_blocks",
     "scoped_evidence",
 ]

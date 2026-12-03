@@ -39,19 +39,20 @@ occurrence は残す ―― external callee の仮定はそれを discharge す�
          fact_id → CallSiteFact.identity.pcode_op_key    ← 既存の object identity
       → proof artifact が運んだ modelled callsite の PcodeOpRef.stable_key() と一致
 
-**具体実行の反例（Issue #18 C2）**: ``proof.concrete_counterexample`` が両 binary の
-具体実行で戻り値の差を確定したとき、その証拠は記号解析の近似に依存しない（witness は
-入力の選び方にすぎず、差を示すのは実行）。したがって落とせるのは **同じ pair の SAT-safety
-の cause**（:data:`CONCRETE_DISCHARGED_REASON_IDS`、記号の反例が安全と示せないこと）だけで、
-それ以外の ``blocks_disequivalence`` / ``blocks_decision`` は残る。仮定（呼び出し規約・
-P-code の意味）は receipt の assumption set に載る。
-
 いずれかが解決できなければ **その cause は落とさない**（fail closed）。occurrence 数・
 並び順・reason 名の一致は対応根拠にしない。ここで落とせなかった理由（outcome
 partition、ABI 幅、recurrence、argument extraction など）は残り、
-``finalize_conditional_decision`` の ``blocks_equivalence`` / ``blocks_decision``
-判定でそのまま効く（その判定は主判定と共通の ``obligation_scope`` の規則。Issue #325 E1 では
-どの証拠も全事実に依存するので、``decision_effect`` だけで阻む従来の規則と同じ結果になる）。
+``finalize_conditional_decision`` の判定でそのまま効く。
+
+**具体実行の反例（Issue #18 C2、Issue #325 E4）**: ``proof.concrete_counterexample`` が両 binary の
+具体実行で戻り値の差を確定した証拠は、projection から何も落とさない。仮定による discharge
+（上の規則: 義務を仮定が引き受けた = REQUIREMENT_COMPLETED に相当）と違い、具体実行は義務を
+満たさない。その証拠がある義務の保証する事実に依存しないこと（non-applicability）は、
+判定の規則 ``obligation_scope`` が証拠ごとに決める: 行の reason の guards（宣言）と証拠の
+``relies_on``（具体実行の証拠は記録された閉包）が交わらなければ ``DISJOINT`` で阻まない。
+SAT-safety の 3 reason は ``SMT_MODEL_REALIZABILITY`` を guards に宣言しているので、具体実行の
+証拠には ``DISJOINT``、同じ行は SMT の証拠（全事実に依存）を従来どおり阻む。仮定（呼び出し規約・
+観測・P-code の意味・入力の妥当性）は receipt の assumption set に載る。
 """
 
 from __future__ import annotations
@@ -102,19 +103,6 @@ ASSUMPTION_DISCHARGED_REASON_IDS = frozenset({
     "call_effect_correspondence_unproven",
     "effect_endpoint_correspondence_unproven",
 })
-
-
-#: 具体実行の反例が引き受ける active cause の reason id: 記号の反例の安全性（SAT-safety）。
-#: 語彙の owner は ``proof.sat_safety_resolution``（ここには写さない）。
-def _concrete_discharged_reason_ids() -> frozenset:
-    from scripts.function_tracer_pcode.proof.sat_safety_resolution import (
-        SAT_SAFETY_TYPED_REASON_IDS,
-    )
-
-    return frozenset(SAT_SAFETY_TYPED_REASON_IDS)
-
-
-CONCRETE_DISCHARGED_REASON_IDS = _concrete_discharged_reason_ids()
 
 
 #: call-effect 域の prerequisite cause 鍵のタグ（``_prerequisite_authority`` が作る）。
@@ -213,22 +201,6 @@ def validated_concrete_proof_artifact(artifact: Any) -> Any:
         )
     artifact.validate()
     return artifact
-
-
-def concrete_discharged_causes(
-    projection: VerifiedLifecycleProjection, *, artifact: Any
-) -> frozenset:
-    """具体実行の反例が引き受けた ``(occurrence_id, cause_id)``: 決定的な artifact のとき、
-    同じ pair の SAT-safety の active cause だけ。"""
-
-    artifact = validated_concrete_proof_artifact(artifact)
-    if not artifact.decisive:
-        return frozenset()
-    return frozenset(
-        (row.occurrence_id, row.cause_id)
-        for row in projection.c_active_base
-        if row.reason_id in CONCRETE_DISCHARGED_REASON_IDS
-    )
 
 
 def conditional_discharged_causes(
@@ -524,11 +496,13 @@ def issue_conditional_decision_with_scope(
             ):
                 raise ValueError("a concrete artifact's reliance is its evidence record's")
             concrete_reliance = concrete_artifact.reliance
+            # Issue #325 E4: a concrete difference discharges nothing; whether a row
+            # blocks it is the scope rule's answer (its guards x the record's reliance)
             decisive.append((
                 ConditionalDecisiveProofKind.CONDITIONAL_CONCRETE_COUNTEREXAMPLE,
                 concrete_artifact.artifact_digest,
                 tuple(concrete_artifact.assumption_set),
-                concrete_discharged_causes(projection, artifact=concrete_artifact),
+                frozenset(),
             ))
     if decisive:
         assumption_set = canonical_assumption_dependencies(
@@ -835,7 +809,7 @@ def run_production_conditional_lane(
                 "conditional_outcome": receipt.conditional_outcome.value,
                 "proof_kind": None,
                 "assumption_count": len(receipt.assumption_set),
-                "discharged_cause_count": len(concrete_discharged_causes(projection, artifact=concrete)),
+                "discharged_cause_count": 0,
                 "non_decisive_reasons": [],
                 "diagnostics": {},
                 **extra,
@@ -898,11 +872,11 @@ def run_production_conditional_lane(
             "conditional_lane": "failed",
             "error": f"{type(exc).__name__}: {exc}",
         }
+    # the causes an external-callee assumption discharged (a concrete difference discharges
+    # none: what it is not blocked by is in the obligation scope record, Issue #325 E4)
     discharged = 0
     if external is not None:
         discharged += len(conditional_discharged_causes(projection, result=result, artifact=external))
-    if concrete_decisive:
-        discharged += len(concrete_discharged_causes(projection, artifact=concrete))
     return {
         "conditional_lane": "issued",
         "conditional_outcome": receipt.conditional_outcome.value,

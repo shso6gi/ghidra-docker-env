@@ -482,13 +482,22 @@ tree> --treatment <ON tree> [--json R] [--pairs P.tsv] [--allow-difference NAME 
 compares two such runs: it first checks that they differ only in the concrete setting
 (source digest, analysis config, environment, pair set, per-pair binary sha256,
 completeness; exit 4 when not comparable, unless each difference is named), then that
-every pair's own record matches its tree's manifest and that the pair status and the
-result JSON agree (exit 5 otherwise), and reports main and conditional transitions, Eq
+every pair's own record matches its tree's manifest, that the pair status and the result
+JSON agree, and that each pair's concrete records agree with one another under the evidence
+producer's contract (Issue #336): a pair whose producer did not start (no input, no budget,
+pair terminal, ...) or stopped is a recorded state, while a lane record that is not the
+producer's artifact, a published artifact a lane that ran does not carry, or an evidence
+column no issued record names is a contradiction (exit 5 otherwise), and reports main and conditional transitions, Eq
 false `NOT_EQ`, Neq / Neq-Core / ground-truth detection, concrete differences (pairs,
 function pairs, witnesses), confirmed pairs held at conditional `UNKNOWN` per remaining
-reason, why a replay established nothing, and the cost against the baseline. A
-conditional `NOT_EQ` is never counted as a `NOT_EQ`. The formal OFF / ON procedure is
-in `eval/README.md`.
+reason, the active rows a confirmed difference was not blocked by (`spared`: judged
+non-applicable under the guard declarations of `authority/decision/obligation_scope.py`,
+Issue #325), why a replay established nothing, and the cost against the baseline. What
+blocked or spared a difference is read from the pair's own `conditional_obligation_scope`
+record and, when the record names the production guard registry, rebuilt with the
+authority's rule; the record, the rebuild and the conditional verdict must agree (exit 5
+otherwise). A conditional `NOT_EQ` is never counted as a `NOT_EQ`. The formal OFF / ON
+procedure is in `eval/README.md`.
 
 ### Measurement subset
 

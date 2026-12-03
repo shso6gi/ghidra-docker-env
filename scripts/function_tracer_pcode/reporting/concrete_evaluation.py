@@ -27,16 +27,25 @@ Sections: the setting each pair actually ran under against its tree's manifest;
 main and conditional transitions; Eq false ``NOT_EQ`` and Neq detection (by
 ground truth, and the Neq-Core view); concrete differences (pairs, function
 pairs, witnesses); confirmed pairs held at conditional ``UNKNOWN`` by other
-blockers, per reason, per combination and per sole remaining reason (what C6
-could gain by releasing one reason); why a replay was not run or established
-nothing; cost against the baseline.
+blockers, per reason, per combination and per sole remaining reason; the rows
+a confirmed difference was not blocked by (``spared``: non-applicability under
+the guard declarations, Issue #325 E4); why a replay was not run or
+established nothing; cost against the baseline.
+
+What blocked or spared a confirmed difference is read from the pair's own
+record (``conditional_obligation_scope``: one basis per cause and evidence),
+named by the result's ``c_active_base``; no list of reasons is kept here.  When
+the record names the production guard registry, the bases are also rebuilt
+with the authority's rule (``obligation_scope.judge_scope_basis``) from the
+rows and the evidence's recorded reliance, and the record, the rebuild and the
+conditional verdict must agree pair by pair.
 
 Every count comes from the pair status, the result JSON in the pair log, the
 runtime receipt and the run manifest.  Nothing is read as zero or as a match
 when it cannot be read: missing and unreadable records are counted on their own.
 The integrity section checks the aggregate against those records (the pair
 status and the result JSON agree, the concrete artifact digests verify, the
-reconstructed remaining blockers agree with the conditional verdict).  The
+scope record, its rebuild and the conditional verdict agree).  The
 report never feeds a verdict.
 """
 
@@ -62,7 +71,7 @@ from scripts.function_tracer_pcode.reporting.pair_outcomes import (
     normalized_sha256,
 )
 
-REPORT_SCHEMA = "concrete-evaluation-report-v3"
+REPORT_SCHEMA = "concrete-evaluation-report-v4"
 RUN_MANIFEST_FILE = "run_manifest.txt"
 
 EXIT_OK = 0
@@ -73,12 +82,11 @@ EXIT_INTEGRITY = 5
 OUTCOME_NOT_EQ = "NOT_EQ"
 OUTCOME_UNKNOWN = "UNKNOWN"
 
-#: Decision effects that keep a conditional NOT_EQ from being issued
-#: (``authority.decision.conditional.finalize_conditional_decision``).
-BLOCKS_NOT_EQ = frozenset({"blocks_disequivalence", "blocks_decision"})
+#: The proof kind of a concrete difference in a scope record.
+CONCRETE_PROOF_KIND = "CONDITIONAL_CONCRETE_COUNTEREXAMPLE"
 
-#: Lane states (``conditional_lane`` diagnostic) in which the concrete replay,
-#: when enabled, always leaves its record.
+#: Lane states (``conditional_lane`` diagnostic) in which the lane reached the
+#: concrete record: it carries the replay's record whenever it was given one.
 LANE_RAN_STATES = frozenset({"issued", "non_decisive", "not_constructed", "over_receipt_bound"})
 
 #: Environment rows of the run manifest whose difference changes what a run
@@ -119,13 +127,13 @@ def _concrete_vocabulary() -> Tuple[str, ...]:
     )
 
 
-def concrete_discharged_reason_ids() -> frozenset:
-    """The reasons a concrete difference discharges (the authority's definition)."""
-    from scripts.function_tracer_pcode.authority.decision.conditional_lane import (
-        CONCRETE_DISCHARGED_REASON_IDS,
+def production_guard_registry() -> Any:
+    """The guard registry the scope rule is evaluated with in production (the authority's)."""
+    from scripts.function_tracer_pcode.authority.decision.obligation_scope import (
+        production_guard_registry as registry,
     )
 
-    return frozenset(CONCRETE_DISCHARGED_REASON_IDS)
+    return registry()
 
 
 # --------------------------------------------------------------------------
@@ -155,6 +163,8 @@ class PairFacts:
     lane: Optional[str] = None
     lane_skipped: Optional[str] = None
     lane_external_proof_kind: Optional[str] = None
+    #: Issue #336: the lane found no record event of R's artifact in the sealed stream
+    lane_concrete_not_in_stream: bool = False
     lane_seconds: Optional[float] = None
     concrete: Optional[Mapping[str, Any]] = None
     #: Issue #336: the issued evidence record (the result's column), when there is one
@@ -162,7 +172,10 @@ class PairFacts:
     concrete_digest_ok: Optional[bool] = None
     #: Issue #336 (E3 stage 2): the concrete evidence producer's record (R before the decision)
     producer: Optional[Mapping[str, Any]] = None
-    blocking_reasons: Tuple[str, ...] = ()
+    #: ``c_active_base`` as ``(occurrence_id, cause_id, reason_id, decision_effect)``, in order
+    active_rows: Tuple[Tuple[str, str, str, str], ...] = ()
+    #: Issue #325: the conditional column's obligation-scope record (``None`` without one)
+    scope_record: Optional[Mapping[str, Any]] = None
     ground_truth: Optional[str] = None
 
     @property
@@ -289,15 +302,18 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     producer = diagnostics.get("concrete_producer")
     if isinstance(producer, Mapping):
         facts.producer = producer
+    # the evidence column is read whether or not a lane record exists (a column
+    # without the lane's record naming it is an inconsistency: concrete_record_state)
+    column = payload.get("conditional_concrete_evidence")
+    if isinstance(column, Mapping):
+        facts.concrete_evidence_column = column
     lane = diagnostics.get("conditional_lane")
     if isinstance(lane, Mapping):
         facts.lane = _text(lane.get("conditional_lane"))
         facts.lane_skipped = _text(lane.get("skipped"))
         facts.lane_external_proof_kind = _text(lane.get("proof_kind"))
+        facts.lane_concrete_not_in_stream = lane.get("concrete_not_in_stream") is True
         concrete = lane.get("concrete_replay")
-        column = payload.get("conditional_concrete_evidence")
-        if isinstance(column, Mapping):
-            facts.concrete_evidence_column = column
         if isinstance(concrete, Mapping):
             facts.concrete = concrete
             facts.concrete_digest_ok = bool(verify_concrete_record(
@@ -307,15 +323,16 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     boundary = timings.get("boundary_seconds") if isinstance(timings, Mapping) else None
     if isinstance(boundary, Mapping):
         facts.lane_seconds = _number(boundary.get("conditional_lane"))
-    blocking = []
+    rows = []
     for row in payload.get("c_active_base") or ():
-        if (
-            isinstance(row, Mapping)
-            and row.get("decision_effect") in BLOCKS_NOT_EQ
-            and isinstance(row.get("reason_id"), str)
-        ):
-            blocking.append(row["reason_id"])
-    facts.blocking_reasons = tuple(blocking)
+        if isinstance(row, Mapping):
+            rows.append(tuple(
+                row.get(name) if isinstance(row.get(name), str) else ""
+                for name in ("occurrence_id", "cause_id", "reason_id", "decision_effect")
+            ))
+    facts.active_rows = tuple(rows)
+    scope = payload.get("conditional_obligation_scope")
+    facts.scope_record = scope if isinstance(scope, Mapping) else None
     return facts
 
 
@@ -487,11 +504,98 @@ def compare_conditions(
 # --------------------------------------------------------------------------
 
 
+def _effective_stages_on(facts: PairFacts) -> bool:
+    effective = (facts.setting or {}).get("effective_stages")
+    return isinstance(effective, list) and bool(effective)
+
+
+def concrete_record_state(facts: PairFacts) -> Tuple[str, Optional[str]]:
+    """``(state, inconsistency)`` of one pair's concrete records (``inconsistency`` is ``None``
+    when the records agree with each other).
+
+    The records are the run setting, the producer's record (R, Issue #336), the lane's
+    concrete record and the result's evidence column.  Production writes them under one
+    contract (``authority.decision.concrete_producer`` / ``conditional_lane``):
+
+    * R that did not start (``no_input``, ``no_budget``, ``pair_terminal``, ...) has no
+      artifact and no event, and the lane has no concrete record: a state, not a failure.
+      Only a failed activation may also record a stop.
+    * R that started has either an artifact or a stop that left nothing; only a spent
+      budget leaves both (a non-decisive artifact).
+    * The lane's record is R's artifact (same artifact digest), and only when R's record
+      event is in the sealed stream; a lane that reached the concrete record carries it.
+    * An issued record names the evidence column, and the column exists only then.
+
+    A tree written before #336 has no producer record: there, a lane that ran carries
+    the replay's record (the stage ran inside the lane).
+    """
+    from scripts.function_tracer_pcode.authority.decision.concrete_producer import (
+        ProducerActivation,
+        ProducerStop,
+    )
+
+    concrete, column, producer = facts.concrete, facts.concrete_evidence_column, facts.producer
+    written = (concrete or {}).get("evidence")
+    names_column = isinstance(written, Mapping) and "column" in written
+    if column is not None and not names_column:
+        return "evidence_column", "evidence_column_without_issued_record"
+    if names_column and column is None:
+        return "evidence_column", "issued_record_without_evidence_column"
+    if not _effective_stages_on(facts):
+        if producer is not None or concrete is not None or column is not None:
+            return "stage_off", "concrete_record_without_stage"
+        return "stage_off", None
+    if producer is None:
+        if facts.lane in LANE_RAN_STATES and concrete is None:
+            return "before_producer", "lane_without_concrete_record"
+        return "before_producer", None
+    activation = _text(producer.get("activation"))
+    artifact = _text(producer.get("artifact_digest"))
+    stop = _text(producer.get("stop"))
+    event = producer.get("event")
+    published = isinstance(event, Mapping) and event.get("published") is True
+    known_activations = {item.value for item in ProducerActivation}
+    if activation not in known_activations:
+        return "producer", "producer_activation_unrecognised"
+    if stop is not None and stop not in {item.value for item in ProducerStop}:
+        return "producer", "producer_stop_unrecognised"
+    if activation != ProducerActivation.RUN.value:
+        if artifact is not None or published or concrete is not None:
+            return f"not_run:{activation}", "concrete_record_without_producer_run"
+        if stop is not None and activation != ProducerActivation.ACTIVATION_FAILED.value:
+            return f"not_run:{activation}", "producer_stop_without_run"
+        return f"not_run:{activation}", None
+    if artifact is None:
+        if stop is None or stop == ProducerStop.BUDGET_EXHAUSTED.value:
+            return "run", "producer_run_without_artifact_or_stop"
+        if published or concrete is not None:
+            return f"stopped:{stop}", "concrete_record_without_producer_artifact"
+        return f"stopped:{stop}", None
+    if stop is not None and stop != ProducerStop.BUDGET_EXHAUSTED.value:
+        return "run", "producer_artifact_with_stop"
+    if concrete is not None and concrete.get("artifact_digest") != artifact:
+        return "run", "lane_record_is_not_producer_artifact"
+    if not published:
+        if concrete is not None:
+            return "event_unpublished", "concrete_record_without_recorded_event"
+        return "event_unpublished", None
+    if facts.lane_concrete_not_in_stream:
+        return "run", "published_event_not_in_sealed_stream"
+    if concrete is None:
+        if facts.lane in LANE_RAN_STATES:
+            return "run", "producer_artifact_absent_from_lane"
+        return "run_lane_not_reached", None
+    return "replayed", None
+
+
 def setting_check(tree: Tree) -> Dict[str, Any]:
-    """Does every pair's own record show the setting its tree's manifest declares?"""
+    """Does every pair's own record show the setting its tree's manifest declares, and do
+    its concrete records agree with each other (``concrete_record_state``)?"""
     counts: Counter = Counter()
     examples: List[str] = []
-    stage_record_anomalies = 0
+    states: Counter = Counter()
+    inconsistencies: Counter = Counter()
+    inconsistent_examples: List[str] = []
     for key, record in tree.records.items():
         facts = tree.facts[key]
         manifest = concrete_setting_of(tree.manifest_for(record))
@@ -519,18 +623,21 @@ def setting_check(tree: Tree) -> Dict[str, Any]:
             counts["disagrees"] += 1
             if len(examples) < 10:
                 examples.append(f"{'/'.join(key)}: manifest {declared} record {effective_text}")
-        stage_on = effective_text != "none"
-        if facts.concrete is not None and not stage_on:
-            stage_record_anomalies += 1
-        if stage_on and facts.lane in LANE_RAN_STATES and facts.concrete is None:
-            stage_record_anomalies += 1
+        state, inconsistency = concrete_record_state(facts)
+        states[state.split(":", 1)[0] if inconsistency else state] += 1
+        if inconsistency is not None:
+            inconsistencies[inconsistency] += 1
+            if len(inconsistent_examples) < 10:
+                inconsistent_examples.append(f"{inconsistency}: {'/'.join(key)}")
     return {
         "pairs": len(tree.records),
         "counts": dict(sorted(counts.items())),
-        "replay_records_inconsistent_with_setting": stage_record_anomalies,
+        "concrete_record_states": dict(sorted(states.items())),
+        "concrete_record_inconsistencies": dict(sorted(inconsistencies.items())),
         "examples": examples,
+        "inconsistent_examples": inconsistent_examples,
         "ok": counts["disagrees"] == 0 and counts["record_missing"] == 0
-        and counts["manifest_unrecorded"] == 0 and stage_record_anomalies == 0,
+        and counts["manifest_unrecorded"] == 0 and not inconsistencies,
     }
 
 
@@ -570,6 +677,10 @@ def pair_funnel_class(facts: PairFacts) -> Tuple[str, str]:
         return "not_eligible", f"main {facts.outcome}"
     if not facts.payload_read:
         return "no_result_payload", ""
+    state, inconsistency = concrete_record_state(facts)
+    if inconsistency is not None:
+        # the records contradict each other (setting_check fails the report on it)
+        return "records_inconsistent", inconsistency
     producer = facts.producer
     if producer is not None:
         # Issue #336 (E3 stage 2): R runs before the decision and records why it did not run
@@ -578,11 +689,17 @@ def pair_funnel_class(facts: PairFacts) -> Tuple[str, str]:
             return "producer_not_run", activation
         if producer.get("artifact_digest") is None and producer.get("stop"):
             return "producer_stopped", _text(producer.get("stop")) or ""
+        if state == "event_unpublished":
+            # R's artifact exists but its record event was refused: the lane never uses it
+            event = producer.get("event")
+            return "producer_event_unpublished", _text((event or {}).get("failure")) or ""
     if facts.lane_skipped:
         return "lane_not_run", facts.lane_skipped
     if facts.lane is None:
         return "lane_not_run", "no_lane_record"
     if facts.concrete is None:
+        # concrete_record_state admits a lane that ran without the replay's record only
+        # when the stage was off
         if facts.lane in LANE_RAN_STATES:
             return "stage_off", facts.lane
         return "lane_stopped", facts.lane
@@ -624,15 +741,175 @@ def pair_funnel_class(facts: PairFacts) -> Tuple[str, str]:
     return "unrecognised", ",".join(reasons)
 
 
-def remaining_blockers(facts: PairFacts, discharged: frozenset) -> Optional[Tuple[str, ...]]:
-    """The reasons still blocking a conditional NOT_EQ after the concrete discharge.
+# Why a confirmed difference's scope cannot be read (not an integrity failure: no column)
+SCOPE_NO_RECORD = "no_scope_record"
+SCOPE_CONCRETE_NOT_IN_RECORD = "concrete_not_in_record"
+# Why it is read from the record alone (no rebuild)
+REBUILD_REGISTRY_DIFFERS = "registry_differs"
+REBUILD_EXTERNAL_LANE = "external_lane_decisive"
+REBUILD_NO_RELIANCE = "no_recorded_reliance"
 
-    ``None`` when they cannot be reconstructed from the result JSON alone: the
-    external-call lane was decisive too, and its discharges are not recorded per row.
+
+@dataclass(frozen=True)
+class ScopeReading:
+    """What blocked and what spared one pair's concrete evidence, from its records.
+
+    ``status`` is ``read`` or why there is nothing to read.  ``blocking`` names the
+    reasons of the causes whose basis blocks the concrete evidence, ``spared`` the
+    ``(reason_id, cause_id)`` of the causes judged ``DISJOINT`` (non-applicability).
+    ``record_consistent``: the record's verdict per evidence, its ``unblocked``
+    flags and the conditional outcome agree.  ``rebuilt`` is ``True`` / ``False``
+    when the bases were rebuilt with the authority's rule and agree / disagree,
+    ``None`` when not rebuilt (``rebuild_skipped`` says why).  ``problems`` lists
+    integrity failures (a cause the rows do not name, an unknown basis, ...).
     """
-    if facts.lane_external_proof_kind:
+
+    status: str
+    blocking: Tuple[str, ...] = ()
+    spared: Tuple[Tuple[str, str], ...] = ()
+    record_consistent: Optional[bool] = None
+    rebuilt: Optional[bool] = None
+    rebuild_skipped: Optional[str] = None
+    registry_digest: Optional[str] = None
+    problems: Tuple[str, ...] = ()
+
+
+def _reliance_digest(reliance: Mapping[str, Any]) -> Optional[str]:
+    """The digest a recorded reliance names, recomputed from its members (``ReliesOn.digest``)."""
+    import hashlib
+
+    try:
+        body = {name: reliance[name] for name in ("schema", "basis", "refs", "unrecorded_sites")}
+    except KeyError:
         return None
-    return tuple(sorted({r for r in facts.blocking_reasons if r not in discharged}))
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _expected_conditional(evidence: Sequence[Mapping[str, Any]], blocked_by: Sequence[bool]) -> str:
+    """The conditional outcome a record's per-evidence verdicts imply (the lane's adoption rule)."""
+    sides = [item.get("side") for item in evidence]
+    if "EQUIVALENCE" in sides and "DISEQUIVALENCE" in sides:
+        return "ERROR"
+    for side, outcome in (("EQUIVALENCE", "EQUIVALENT"), ("DISEQUIVALENCE", "NOT_EQ")):
+        if side in sides:
+            return outcome if any(s == side and not b for s, b in zip(sides, blocked_by)) else OUTCOME_UNKNOWN
+    return OUTCOME_UNKNOWN
+
+
+def scope_reading(facts: PairFacts, registry: Any) -> ScopeReading:
+    """Read (and, under the production registry, rebuild) one pair's concrete scope."""
+    from scripts.function_tracer_pcode.authority.contracts import authority_digest
+    from scripts.function_tracer_pcode.authority.decision.obligation_scope import (
+        DecisionSide,
+        ScopeBasis,
+        judge_scope_basis,
+        scope_basis_blocks,
+    )
+    from scripts.function_tracer_pcode.core.fact_reliance import (
+        FactKind,
+        FactRef,
+        FactSide,
+        FactSlot,
+        FactTarget,
+        RelianceBasis,
+    )
+
+    record = facts.scope_record
+    if record is None:
+        return ScopeReading(SCOPE_NO_RECORD)
+    evidence = [item for item in record.get("evidence") or () if isinstance(item, Mapping)]
+    kinds = [item.get("proof_kind") for item in evidence]
+    if CONCRETE_PROOF_KIND not in kinds:
+        return ScopeReading(SCOPE_CONCRETE_NOT_IN_RECORD, registry_digest=record.get("guard_registry_digest"))
+    index = kinds.index(CONCRETE_PROOF_KIND)
+    rows_by_cause = {cause: (reason, effect) for _occ, cause, reason, effect in facts.active_rows}
+    problems: List[str] = []
+    causes = [item for item in record.get("causes") or () if isinstance(item, Mapping)]
+    blocked_by = [False] * len(evidence)
+    blocking: Set[str] = set()
+    spared: List[Tuple[str, str]] = []
+    bases_of: Dict[str, List[str]] = {}
+    for cause in causes:
+        cause_id = cause.get("cause_id")
+        bases = cause.get("bases")
+        if cause_id not in rows_by_cause:
+            problems.append("cause_not_in_rows")
+            continue
+        if not isinstance(bases, list) or len(bases) != len(evidence):
+            problems.append("bases_not_per_evidence")
+            continue
+        try:
+            parsed = [ScopeBasis(value) for value in bases]
+        except ValueError:
+            problems.append("unknown_basis")
+            continue
+        bases_of[cause_id] = list(bases)
+        reason = rows_by_cause[cause_id][0]
+        for position, basis in enumerate(parsed):
+            if scope_basis_blocks(basis):
+                blocked_by[position] = True
+        if scope_basis_blocks(parsed[index]):
+            blocking.add(reason)
+        elif parsed[index] is ScopeBasis.DISJOINT:
+            spared.append((reason, cause_id))
+    flags = [item.get("unblocked") for item in evidence]
+    record_consistent = (
+        not problems
+        and flags == [not b for b in blocked_by]
+        and _expected_conditional(evidence, blocked_by) == (facts.conditional or OUTCOME_UNKNOWN)
+    )
+    reading = dict(
+        status="read", blocking=tuple(sorted(blocking)), spared=tuple(sorted(spared)),
+        record_consistent=record_consistent, registry_digest=record.get("guard_registry_digest"),
+        problems=tuple(sorted(set(problems))),
+    )
+    # the rebuild: only under the registry this code evaluates with, only when the
+    # rows of the lane are the result's rows (no external-callee discharge)
+    if record.get("guard_registry_digest") != registry.digest:
+        return ScopeReading(**reading, rebuild_skipped=REBUILD_REGISTRY_DIFFERS)
+    if facts.lane_external_proof_kind:
+        return ScopeReading(**reading, rebuild_skipped=REBUILD_EXTERNAL_LANE)
+    reliance = facts.evidence_core.get("reliance")
+    if not isinstance(reliance, Mapping) or not isinstance(reliance.get("refs"), list):
+        return ScopeReading(**reading, rebuild_skipped=REBUILD_NO_RELIANCE)
+    rebuilt = True
+    try:
+        refs = [
+            FactRef(FactKind(kind), FactTarget(FactSide(side), FactSlot(slot)))
+            for kind, side, slot in reliance["refs"]
+        ]
+        basis = RelianceBasis(reliance.get("basis"))
+    except (TypeError, ValueError):
+        return ScopeReading(**{**reading, "problems": tuple(sorted({*problems, "reliance_unreadable"}))}, rebuilt=False)
+    if (
+        _reliance_digest(reliance) != reliance.get("digest")
+        or evidence[index].get("relies_on_digest") != reliance.get("digest")
+        or evidence[index].get("relies_on_basis") != basis.value
+    ):
+        rebuilt = False
+    rows = facts.active_rows
+    if (
+        record.get("row_count") != len(rows)
+        or record.get("rows_digest") != authority_digest([[occ, cause] for occ, cause, _r, _e in rows])
+        or set(bases_of) != {cause for _occ, cause, _r, _e in rows}
+    ):
+        rebuilt = False
+    for cause_id, bases in bases_of.items():
+        reason, effect = rows_by_cause[cause_id]
+        again = judge_scope_basis(
+            decision_effect=effect, reason_id=reason, side=DecisionSide.DISEQUIVALENCE,
+            reliance_basis=basis, refs=refs, registry=registry,
+        )
+        if again.value != bases[index]:
+            rebuilt = False
+    return ScopeReading(**reading, rebuilt=rebuilt)
+
+
+def remaining_blockers(facts: PairFacts, registry: Any) -> Optional[Tuple[str, ...]]:
+    """The reasons blocking a pair's concrete evidence, from its scope record (``None`` unread)."""
+    reading = scope_reading(facts, registry)
+    return reading.blocking if reading.status == "read" else None
 
 
 # --------------------------------------------------------------------------
@@ -868,29 +1145,51 @@ def observation(tree: Tree) -> Dict[str, Any]:
 
 
 def blocked(tree: Tree) -> Dict[str, Any]:
-    """Confirmed pairs whose conditional column stayed short of NOT_EQ, and why."""
-    discharged = concrete_discharged_reason_ids()
+    """Confirmed pairs whose conditional column stayed short of NOT_EQ, and why;
+    and what every confirmed difference was spared by (Issue #325 E4)."""
+    registry = production_guard_registry()
     per_reason: Counter = Counter()
     per_reason_functions: Dict[str, Set[Tuple[str, str]]] = {}
     sole: Counter = Counter()
     combos: Counter = Counter()
     consistency: Counter = Counter()
-    not_reconstructible = 0
+    unread: Counter = Counter()
+    rebuild_skipped: Counter = Counter()
+    problems: Counter = Counter()
+    record_registries: Counter = Counter()
+    spared_pairs = []
+    spared_reasons: Counter = Counter()
+    spared_reason_functions: Dict[str, Set[Tuple[str, str]]] = {}
+    spared_causes: Counter = Counter()
+    spared_origins: Counter = Counter()
     held = []
     for f in tree.facts.values():
         if not f.concrete_decisive:
             continue
-        rest = remaining_blockers(f, discharged)
-        if rest is None:
-            not_reconstructible += 1
+        reading = scope_reading(f, registry)
+        if reading.status != "read":
+            unread[reading.status] += 1
             continue
-        issued_not_eq = f.conditional == OUTCOME_NOT_EQ
-        if issued_not_eq == (not rest):
-            consistency["agrees"] += 1
+        record_registries[reading.registry_digest or ""] += 1
+        consistency["record_agrees" if reading.record_consistent else "record_disagrees"] += 1
+        if reading.rebuilt is None:
+            rebuild_skipped[reading.rebuild_skipped] += 1
         else:
-            consistency["disagrees"] += 1
-        if issued_not_eq:
+            consistency["rebuild_agrees" if reading.rebuilt else "rebuild_disagrees"] += 1
+        for problem in reading.problems:
+            problems[problem] += 1
+        if reading.spared and f.conditional == OUTCOME_NOT_EQ and not reading.blocking:
+            spared_pairs.append(f)
+            origin = ((f.evidence_core.get("difference") or {}).get("input") or {}).get("origin")
+            spared_origins[origin or "unknown"] += 1
+            for reason in sorted({reason for reason, _cause in reading.spared}):
+                spared_reasons[reason] += 1
+                spared_reason_functions.setdefault(reason, set()).add(f.function_pair)
+            for reason, _cause in reading.spared:
+                spared_causes[reason] += 1
+        if f.conditional == OUTCOME_NOT_EQ:
             continue
+        rest = reading.blocking
         held.append(f)
         combos[",".join(rest) or "<none>"] += 1
         for reason in rest:
@@ -898,6 +1197,7 @@ def blocked(tree: Tree) -> Dict[str, Any]:
             per_reason_functions.setdefault(reason, set()).add(f.function_pair)
         if len(rest) == 1:
             sole[rest[0]] += 1
+    registry_json = registry.to_json()
     return {
         **_pairs_and_functions(held),
         "by_label": {label: _pairs_and_functions(f for f in held if f.label == label)
@@ -907,10 +1207,34 @@ def blocked(tree: Tree) -> Dict[str, Any]:
                                 "sole_remaining_reason_pairs": sole.get(reason, 0)}
                        for reason, count in per_reason.most_common()},
         "combinations": dict(combos.most_common()),
-        "reconstruction": {**dict(consistency), "not_reconstructible": not_reconstructible},
-        "discharged_by_concrete": sorted(discharged),
+        "reconstruction": {
+            **{key: consistency.get(key, 0) for key in
+               ("record_agrees", "record_disagrees", "rebuild_agrees", "rebuild_disagrees")},
+            "rebuild_skipped": dict(sorted(rebuild_skipped.items())),
+            "unread": dict(sorted(unread.items())),
+            "problems": dict(sorted(problems.items())),
+        },
+        "scope": {
+            "registry_digest": registry_json["digest"],
+            "declarations": [
+                {key: item[key] for key in ("reason_id", "guards", "target_scope")}
+                for item in registry_json["declarations"]
+            ],
+            "record_registry_digests": dict(sorted(record_registries.items())),
+        },
+        "spared": {
+            **_pairs_and_functions(spared_pairs),
+            "by_label": {label: _pairs_and_functions(f for f in spared_pairs if f.label == label)
+                         for label in (LABEL_EQ, LABEL_NEQ)},
+            "per_reason": {reason: {"pairs": count, "causes": spared_causes[reason],
+                                    "function_pairs": len(spared_reason_functions[reason])}
+                           for reason, count in spared_reasons.most_common()},
+            "input_origins": dict(sorted(spared_origins.items())),
+            "note": ("confirmed differences issued as conditional NOT_EQ while active rows of these reasons "
+                     "were judged DISJOINT (non-applicability under the guard declarations), not discharged"),
+        },
         "note": ("sole_remaining_reason_pairs: confirmed pairs that would reach conditional NOT_EQ "
-                 "if that one reason were also discharged (C6 material, not a decision)"),
+                 "if that one reason were declared non-applicable as well (material, not a decision)"),
     }
 
 
@@ -1006,6 +1330,13 @@ def integrity(tree: Tree) -> Dict[str, Any]:
             kind.startswith("CONCRETE_") for kind in f.status_receipt_premise_kinds
         ):
             bad("confirmed_without_concrete_premises", key)
+        # the evidence column, the conditional verdict and its receipt's premises go together
+        if f.concrete_evidence_column is not None and f.conditional is None:
+            bad("evidence_column_without_conditional", key)
+        if any(kind.startswith("CONCRETE_") for kind in f.status_receipt_premise_kinds) and (
+            f.concrete_evidence_column is None
+        ):
+            bad("concrete_premises_without_evidence_column", key)
         if (f.payload_final_outcome is not None and f.outcome in ("EQUIVALENT", "NOT_EQ", "UNKNOWN")
                 and f.payload_final_outcome != f.outcome):
             bad("status_main_vs_result_json", key)
@@ -1076,31 +1407,43 @@ def report_exit_code(report: Mapping[str, Any]) -> int:
     sides = ("baseline", "treatment")
     if not all(report["setting_records"][s]["ok"] and report["integrity"][s]["ok"] for s in sides):
         return EXIT_INTEGRITY
-    if report["blocked"]["reconstruction"].get("disagrees"):
+    reconstruction = report["blocked"]["reconstruction"]
+    if (reconstruction.get("record_disagrees") or reconstruction.get("rebuild_disagrees")
+            or reconstruction.get("problems")):
         return EXIT_INTEGRITY
     return EXIT_OK
 
 
 def pair_rows(baseline: Tree, treatment: Tree) -> List[str]:
     """One TSV row per pair (for audits outside the report)."""
-    discharged = concrete_discharged_reason_ids()
+    registry = production_guard_registry()
     rows = ["\t".join((
         "sample", "function", "left", "right", "label", "ground_truth",
         "baseline_main", "treatment_main", "baseline_conditional", "treatment_conditional",
-        "funnel", "funnel_detail", "concrete_difference", "remaining_blockers",
+        "funnel", "funnel_detail", "concrete_difference", "remaining_blockers", "spared_reasons", "scope_check",
     ))]
     for key in sorted(set(baseline.facts) | set(treatment.facts)):
         b = baseline.facts.get(key)
         t = treatment.facts.get(key)
         ref = t or b
         cls, detail = pair_funnel_class(t) if t else ("missing", "")
-        rest = remaining_blockers(t, discharged) if t and t.concrete_decisive else ()
+        reading = scope_reading(t, registry) if t and t.concrete_decisive else None
+        if reading is None:
+            rest, spared, check = "", "", ""
+        elif reading.status != "read":
+            rest, spared, check = "?", "?", reading.status
+        else:
+            rest = ",".join(reading.blocking)
+            spared = ",".join(sorted({reason for reason, _cause in reading.spared}))
+            check = ("record_ok" if reading.record_consistent else "record_DISAGREES") + "/" + (
+                reading.rebuild_skipped if reading.rebuilt is None
+                else "rebuilt_ok" if reading.rebuilt else "rebuild_DISAGREES"
+            )
         rows.append("\t".join((
             *key, ref.label, ref.ground_truth or "",
             b.outcome if b else "MISSING", t.outcome if t else "MISSING",
             (b.conditional or "NONE") if b else "MISSING", (t.conditional or "NONE") if t else "MISSING",
-            cls, detail, "1" if t and t.concrete_decisive else "0",
-            "?" if rest is None else ",".join(rest),
+            cls, detail, "1" if t and t.concrete_decisive else "0", rest, spared, check,
         )))
     return rows
 
@@ -1122,6 +1465,10 @@ def format_report(report: Mapping[str, Any]) -> str:
         for side, value in report[section].items():
             lines.append(f"{section} {side}: ok={value['ok']} "
                          f"{value.get('counts') or value.get('failures')}")
+            if section == "setting_records":
+                lines.append(f"  concrete records {side}: {value['concrete_record_states']} "
+                             f"inconsistent {value['concrete_record_inconsistencies']}")
+                lines.extend(f"    {example}" for example in value["inconsistent_examples"])
     trans = report["transitions"]
     matrix = {f"{row['before']}->{row['after']}": row["count"] for row in trans["main"].get("matrix", [])}
     lines.append(f"main transitions: {matrix}")
@@ -1147,9 +1494,17 @@ def format_report(report: Mapping[str, Any]) -> str:
     for key, value in ob["elements"].items():
         lines.append(f"  {key}: {value}")
     bl = report["blocked"]
+    lines.append(f"scope: registry {bl['scope']['registry_digest'][:16]} "
+                 f"({len(bl['scope']['declarations'])} declarations); records name "
+                 f"{ {digest[:16]: n for digest, n in bl['scope']['record_registry_digests'].items()} }")
     lines.append(f"confirmed but held: {bl['pairs']} pairs / {bl['function_pairs']} function pairs; "
                  f"reconstruction {bl['reconstruction']}")
     for reason, value in bl["per_reason"].items():
+        lines.append(f"  {reason}: {value}")
+    sp = bl["spared"]
+    lines.append(f"spared (non-applicability): {sp['pairs']} pairs / {sp['function_pairs']} function pairs; "
+                 f"origins {sp['input_origins']}")
+    for reason, value in sp["per_reason"].items():
         lines.append(f"  {reason}: {value}")
     lines.append(f"funnel: {report['funnel']['pairs']}")
     lines.append(f"witnesses: {report['funnel']['witnesses']}")
