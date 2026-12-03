@@ -85,8 +85,8 @@ OUTCOME_UNKNOWN = "UNKNOWN"
 #: The proof kind of a concrete difference in a scope record.
 CONCRETE_PROOF_KIND = "CONDITIONAL_CONCRETE_COUNTEREXAMPLE"
 
-#: Lane states (``conditional_lane`` diagnostic) in which the concrete replay,
-#: when enabled, always leaves its record.
+#: Lane states (``conditional_lane`` diagnostic) in which the lane reached the
+#: concrete record: it carries the replay's record whenever it was given one.
 LANE_RAN_STATES = frozenset({"issued", "non_decisive", "not_constructed", "over_receipt_bound"})
 
 #: Environment rows of the run manifest whose difference changes what a run
@@ -163,6 +163,8 @@ class PairFacts:
     lane: Optional[str] = None
     lane_skipped: Optional[str] = None
     lane_external_proof_kind: Optional[str] = None
+    #: Issue #336: the lane found no record event of R's artifact in the sealed stream
+    lane_concrete_not_in_stream: bool = False
     lane_seconds: Optional[float] = None
     concrete: Optional[Mapping[str, Any]] = None
     #: Issue #336: the issued evidence record (the result's column), when there is one
@@ -300,15 +302,18 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     producer = diagnostics.get("concrete_producer")
     if isinstance(producer, Mapping):
         facts.producer = producer
+    # the evidence column is read whether or not a lane record exists (a column
+    # without the lane's record naming it is an inconsistency: concrete_record_state)
+    column = payload.get("conditional_concrete_evidence")
+    if isinstance(column, Mapping):
+        facts.concrete_evidence_column = column
     lane = diagnostics.get("conditional_lane")
     if isinstance(lane, Mapping):
         facts.lane = _text(lane.get("conditional_lane"))
         facts.lane_skipped = _text(lane.get("skipped"))
         facts.lane_external_proof_kind = _text(lane.get("proof_kind"))
+        facts.lane_concrete_not_in_stream = lane.get("concrete_not_in_stream") is True
         concrete = lane.get("concrete_replay")
-        column = payload.get("conditional_concrete_evidence")
-        if isinstance(column, Mapping):
-            facts.concrete_evidence_column = column
         if isinstance(concrete, Mapping):
             facts.concrete = concrete
             facts.concrete_digest_ok = bool(verify_concrete_record(
@@ -499,11 +504,98 @@ def compare_conditions(
 # --------------------------------------------------------------------------
 
 
+def _effective_stages_on(facts: PairFacts) -> bool:
+    effective = (facts.setting or {}).get("effective_stages")
+    return isinstance(effective, list) and bool(effective)
+
+
+def concrete_record_state(facts: PairFacts) -> Tuple[str, Optional[str]]:
+    """``(state, inconsistency)`` of one pair's concrete records (``inconsistency`` is ``None``
+    when the records agree with each other).
+
+    The records are the run setting, the producer's record (R, Issue #336), the lane's
+    concrete record and the result's evidence column.  Production writes them under one
+    contract (``authority.decision.concrete_producer`` / ``conditional_lane``):
+
+    * R that did not start (``no_input``, ``no_budget``, ``pair_terminal``, ...) has no
+      artifact and no event, and the lane has no concrete record: a state, not a failure.
+      Only a failed activation may also record a stop.
+    * R that started has either an artifact or a stop that left nothing; only a spent
+      budget leaves both (a non-decisive artifact).
+    * The lane's record is R's artifact (same artifact digest), and only when R's record
+      event is in the sealed stream; a lane that reached the concrete record carries it.
+    * An issued record names the evidence column, and the column exists only then.
+
+    A tree written before #336 has no producer record: there, a lane that ran carries
+    the replay's record (the stage ran inside the lane).
+    """
+    from scripts.function_tracer_pcode.authority.decision.concrete_producer import (
+        ProducerActivation,
+        ProducerStop,
+    )
+
+    concrete, column, producer = facts.concrete, facts.concrete_evidence_column, facts.producer
+    written = (concrete or {}).get("evidence")
+    names_column = isinstance(written, Mapping) and "column" in written
+    if column is not None and not names_column:
+        return "evidence_column", "evidence_column_without_issued_record"
+    if names_column and column is None:
+        return "evidence_column", "issued_record_without_evidence_column"
+    if not _effective_stages_on(facts):
+        if producer is not None or concrete is not None or column is not None:
+            return "stage_off", "concrete_record_without_stage"
+        return "stage_off", None
+    if producer is None:
+        if facts.lane in LANE_RAN_STATES and concrete is None:
+            return "before_producer", "lane_without_concrete_record"
+        return "before_producer", None
+    activation = _text(producer.get("activation"))
+    artifact = _text(producer.get("artifact_digest"))
+    stop = _text(producer.get("stop"))
+    event = producer.get("event")
+    published = isinstance(event, Mapping) and event.get("published") is True
+    known_activations = {item.value for item in ProducerActivation}
+    if activation not in known_activations:
+        return "producer", "producer_activation_unrecognised"
+    if stop is not None and stop not in {item.value for item in ProducerStop}:
+        return "producer", "producer_stop_unrecognised"
+    if activation != ProducerActivation.RUN.value:
+        if artifact is not None or published or concrete is not None:
+            return f"not_run:{activation}", "concrete_record_without_producer_run"
+        if stop is not None and activation != ProducerActivation.ACTIVATION_FAILED.value:
+            return f"not_run:{activation}", "producer_stop_without_run"
+        return f"not_run:{activation}", None
+    if artifact is None:
+        if stop is None or stop == ProducerStop.BUDGET_EXHAUSTED.value:
+            return "run", "producer_run_without_artifact_or_stop"
+        if published or concrete is not None:
+            return f"stopped:{stop}", "concrete_record_without_producer_artifact"
+        return f"stopped:{stop}", None
+    if stop is not None and stop != ProducerStop.BUDGET_EXHAUSTED.value:
+        return "run", "producer_artifact_with_stop"
+    if concrete is not None and concrete.get("artifact_digest") != artifact:
+        return "run", "lane_record_is_not_producer_artifact"
+    if not published:
+        if concrete is not None:
+            return "event_unpublished", "concrete_record_without_recorded_event"
+        return "event_unpublished", None
+    if facts.lane_concrete_not_in_stream:
+        return "run", "published_event_not_in_sealed_stream"
+    if concrete is None:
+        if facts.lane in LANE_RAN_STATES:
+            return "run", "producer_artifact_absent_from_lane"
+        return "run_lane_not_reached", None
+    return "replayed", None
+
+
 def setting_check(tree: Tree) -> Dict[str, Any]:
-    """Does every pair's own record show the setting its tree's manifest declares?"""
+    """Does every pair's own record show the setting its tree's manifest declares, and do
+    its concrete records agree with each other (``concrete_record_state``)?"""
     counts: Counter = Counter()
     examples: List[str] = []
-    stage_record_anomalies = 0
+    states: Counter = Counter()
+    inconsistencies: Counter = Counter()
+    inconsistent_examples: List[str] = []
     for key, record in tree.records.items():
         facts = tree.facts[key]
         manifest = concrete_setting_of(tree.manifest_for(record))
@@ -531,18 +623,21 @@ def setting_check(tree: Tree) -> Dict[str, Any]:
             counts["disagrees"] += 1
             if len(examples) < 10:
                 examples.append(f"{'/'.join(key)}: manifest {declared} record {effective_text}")
-        stage_on = effective_text != "none"
-        if facts.concrete is not None and not stage_on:
-            stage_record_anomalies += 1
-        if stage_on and facts.lane in LANE_RAN_STATES and facts.concrete is None:
-            stage_record_anomalies += 1
+        state, inconsistency = concrete_record_state(facts)
+        states[state.split(":", 1)[0] if inconsistency else state] += 1
+        if inconsistency is not None:
+            inconsistencies[inconsistency] += 1
+            if len(inconsistent_examples) < 10:
+                inconsistent_examples.append(f"{inconsistency}: {'/'.join(key)}")
     return {
         "pairs": len(tree.records),
         "counts": dict(sorted(counts.items())),
-        "replay_records_inconsistent_with_setting": stage_record_anomalies,
+        "concrete_record_states": dict(sorted(states.items())),
+        "concrete_record_inconsistencies": dict(sorted(inconsistencies.items())),
         "examples": examples,
+        "inconsistent_examples": inconsistent_examples,
         "ok": counts["disagrees"] == 0 and counts["record_missing"] == 0
-        and counts["manifest_unrecorded"] == 0 and stage_record_anomalies == 0,
+        and counts["manifest_unrecorded"] == 0 and not inconsistencies,
     }
 
 
@@ -582,6 +677,10 @@ def pair_funnel_class(facts: PairFacts) -> Tuple[str, str]:
         return "not_eligible", f"main {facts.outcome}"
     if not facts.payload_read:
         return "no_result_payload", ""
+    state, inconsistency = concrete_record_state(facts)
+    if inconsistency is not None:
+        # the records contradict each other (setting_check fails the report on it)
+        return "records_inconsistent", inconsistency
     producer = facts.producer
     if producer is not None:
         # Issue #336 (E3 stage 2): R runs before the decision and records why it did not run
@@ -590,11 +689,17 @@ def pair_funnel_class(facts: PairFacts) -> Tuple[str, str]:
             return "producer_not_run", activation
         if producer.get("artifact_digest") is None and producer.get("stop"):
             return "producer_stopped", _text(producer.get("stop")) or ""
+        if state == "event_unpublished":
+            # R's artifact exists but its record event was refused: the lane never uses it
+            event = producer.get("event")
+            return "producer_event_unpublished", _text((event or {}).get("failure")) or ""
     if facts.lane_skipped:
         return "lane_not_run", facts.lane_skipped
     if facts.lane is None:
         return "lane_not_run", "no_lane_record"
     if facts.concrete is None:
+        # concrete_record_state admits a lane that ran without the replay's record only
+        # when the stage was off
         if facts.lane in LANE_RAN_STATES:
             return "stage_off", facts.lane
         return "lane_stopped", facts.lane
@@ -1225,6 +1330,13 @@ def integrity(tree: Tree) -> Dict[str, Any]:
             kind.startswith("CONCRETE_") for kind in f.status_receipt_premise_kinds
         ):
             bad("confirmed_without_concrete_premises", key)
+        # the evidence column, the conditional verdict and its receipt's premises go together
+        if f.concrete_evidence_column is not None and f.conditional is None:
+            bad("evidence_column_without_conditional", key)
+        if any(kind.startswith("CONCRETE_") for kind in f.status_receipt_premise_kinds) and (
+            f.concrete_evidence_column is None
+        ):
+            bad("concrete_premises_without_evidence_column", key)
         if (f.payload_final_outcome is not None and f.outcome in ("EQUIVALENT", "NOT_EQ", "UNKNOWN")
                 and f.payload_final_outcome != f.outcome):
             bad("status_main_vs_result_json", key)
@@ -1353,6 +1465,10 @@ def format_report(report: Mapping[str, Any]) -> str:
         for side, value in report[section].items():
             lines.append(f"{section} {side}: ok={value['ok']} "
                          f"{value.get('counts') or value.get('failures')}")
+            if section == "setting_records":
+                lines.append(f"  concrete records {side}: {value['concrete_record_states']} "
+                             f"inconsistent {value['concrete_record_inconsistencies']}")
+                lines.extend(f"    {example}" for example in value["inconsistent_examples"])
     trans = report["transitions"]
     matrix = {f"{row['before']}->{row['after']}": row["count"] for row in trans["main"].get("matrix", [])}
     lines.append(f"main transitions: {matrix}")

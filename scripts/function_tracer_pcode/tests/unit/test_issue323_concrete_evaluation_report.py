@@ -158,9 +158,11 @@ SAT = "counterexample_analysis_safety_unproven"
 
 
 class TreeBuilder:
-    def __init__(self, root: Path, stages: str, budget: str, **manifest: str) -> None:
+    def __init__(self, root: Path, stages: str, budget: str, *, producer: bool = False, **manifest: str) -> None:
         self.root = root
         self.on = stages != "none"
+        #: write the producer's record as production does since #336 (``False``: a tree before it)
+        self.producer = producer and self.on
         root.mkdir(parents=True)
         self.manifest = _manifest(stages, budget, **manifest)
         self.paths: List[str] = []
@@ -170,6 +172,7 @@ class TreeBuilder:
              rows=(), payload: bool = True, setting: Optional[Dict[str, Any]] = None,
              shas=(SHA_A, SHA_B), payload_conditional: Any = "same", premise_kinds=None,
              scope: Optional[str] = "production", scope_record: Optional[Dict[str, Any]] = None,
+             producer: Any = "auto", column: Any = "auto",
              ) -> None:
         concrete = (lane or {}).get("concrete_replay")
         confirmed = bool(((concrete or {}).get("artifact_payload") or {}).get("proof_kind"))
@@ -215,14 +218,35 @@ class TreeBuilder:
             }
             if lane is not None:
                 result["diagnostics"]["conditional_lane"] = lane
-            if evidence is not None:
-                result["conditional_concrete_evidence"] = dict(evidence.to_json())
+            if producer == "auto":
+                producer = self._production_producer(lane, outcome) if self.producer else None
+            if producer is not None:
+                result["diagnostics"]["concrete_producer"] = producer
+            if column == "auto":
+                column = dict(evidence.to_json()) if evidence is not None else None
+            if column is not None:
+                result["conditional_concrete_evidence"] = column
             if scope_record is not None:
                 result["conditional_obligation_scope"] = scope_record
             log += ("=== EQUIVALENCE_RESULT_JSON_BEGIN ===\n" + json.dumps(result)
                     + "\n=== EQUIVALENCE_RESULT_JSON_END ===\n")
         (directory / f"{stem}.log").write_text(log)
         self.paths.append(f"{sample}/{function}/{stem}.pair-status.json")
+
+    @staticmethod
+    def _production_producer(lane: Optional[Dict[str, Any]], outcome: str) -> Dict[str, Any]:
+        """R's record as production writes it for this lane record and outcome (Issue #336)."""
+        lane = lane or {}
+        if outcome == "NOT_EQ":
+            return _producer("not_needed")
+        concrete = lane.get("concrete_replay")
+        if concrete is not None:
+            return _producer("run", artifact=concrete["artifact_digest"])
+        if lane.get("skipped") == "counterexample_committed":
+            return _producer("not_needed")
+        if lane.get("skipped") == "pair_terminal":
+            return _producer("pair_terminal")
+        return _producer("no_input")
 
     def close(self) -> Path:
         (self.root / "run_manifest.txt").write_text(
@@ -232,6 +256,21 @@ class TreeBuilder:
             "expected_pair_status_paths": sorted(self.paths), "verified_skipped_pair_status_paths": [],
         }))
         return self.root
+
+
+def _producer(activation: str, *, artifact: Optional[str] = None, stop: Optional[str] = None,
+              published: Optional[bool] = None) -> Dict[str, Any]:
+    """The producer's record (``authority.decision.concrete_producer.ProducerRecord.to_json``)."""
+    published = artifact is not None if published is None else published
+    return {
+        "version": "concrete-evidence-producer-v1", "activation": activation, "stop": stop,
+        "stop_detail": None, "committed_input": None, "provisional_outcome": "UNKNOWN",
+        "provisional_seconds": 0.1, "budget_seconds": 60.0 if activation == "run" else None,
+        "reserve_seconds": 31.0 if activation == "run" else None, "seconds": 0.5,
+        "artifact_digest": artifact,
+        "event": {"published": published, "failure": None if published or artifact is None else "refused",
+                  "sequence": 13 if published else None},
+    }
 
 
 def _lane(concrete=None, **extra) -> Dict[str, Any]:
@@ -299,10 +338,12 @@ def _populate(builder: TreeBuilder, scope: str = "production") -> None:
     builder.pair(EQ_SAMPLE, "e", "B1", "B3", outcome="UNKNOWN", lane=_lane(same), rows=[_row(SAT)])
 
 
-@pytest.fixture
-def trees(tmp_path):
+@pytest.fixture(params=[True, False], ids=["producer", "before_producer"])
+def trees(tmp_path, request):
+    """An OFF and an ON tree; the ON tree as production writes it since #336 (with the
+    producer's records) or as a tree before it."""
     off = TreeBuilder(tmp_path / "off", "none", "0")
-    on = TreeBuilder(tmp_path / "on", "witness_replay", "60")
+    on = TreeBuilder(tmp_path / "on", "witness_replay", "60", producer=request.param)
     _populate(off)
     _populate(on)
     return off.close(), on.close()
@@ -405,14 +446,18 @@ def test_a_tree_written_before_e4_is_read_from_its_records_alone(tmp_path):
 
 def test_the_funnel_separates_each_reason_a_pair_left_the_replay(trees):
     funnel = ce.build_report(*trees)["funnel"]
+    # with the producer's records, the committed pair says why R did not start (#336)
+    with_producer = any(f.producer is not None for f in ce.load_tree(trees[1]).facts.values())
+    left = ("producer_not_run", {"not_needed": 1}) if with_producer else (
+        "lane_not_run", {"counterexample_committed": 1})
 
     assert funnel["pairs"] == {
         "confirmed": 4, "not_eligible": 3, "replayed_no_evidence": 2, "no_witness": 1,
-        "plan_refused_input": 1, "lane_not_run": 1,
+        "plan_refused_input": 1, left[0]: 1,
     }
     assert funnel["pair_details"]["replayed_no_evidence"] == {
         "hazard+limit+budget_exhausted": 1, "no_difference": 1}
-    assert funnel["pair_details"]["lane_not_run"] == {"counterexample_committed": 1}
+    assert funnel["pair_details"][left[0]] == left[1]
     assert funnel["witnesses"] == {"confirmed": 4, "hazard": 1, "limit": 1, "no_difference": 1}
 
 
@@ -509,7 +554,8 @@ def test_a_replay_record_in_an_off_tree_is_an_integrity_failure(tmp_path):
     on.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", lane=_lane(record))
     report = ce.build_report(off.close(), on.close())
 
-    assert report["setting_records"]["baseline"]["replay_records_inconsistent_with_setting"] == 1
+    assert report["setting_records"]["baseline"]["concrete_record_inconsistencies"] == {
+        "concrete_record_without_stage": 1}
     assert ce.report_exit_code(report) == ce.EXIT_INTEGRITY
 
 
@@ -639,3 +685,156 @@ def test_the_cli_writes_json_and_tsv_and_returns_the_exit_code(trees, tmp_path, 
     assert len(held) == 1
     assert held[0].split("\t")[14:] == ["counterexample_analysis_safety_unproven", "record_ok/rebuilt_ok"]
     assert "COMPARABLE" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------
+# The concrete records against the producer contract (Issue #336; #325 E4 PR-A)
+# --------------------------------------------------------------------------
+
+
+def _producer_trees(tmp_path):
+    off = TreeBuilder(tmp_path / "off", "none", "0")
+    on = TreeBuilder(tmp_path / "on", "witness_replay", "60", producer=True)
+    _populate(off)
+    _populate(on)
+    return off, on
+
+
+@pytest.mark.parametrize("activation,lane", [
+    ("no_input", _lane()),
+    ("no_input", _lane(conditional_lane="not_constructed")),
+    ("no_budget", _lane(conditional_lane="not_constructed")),
+    ("pair_terminal", {"skipped": "pair_terminal"}),
+    ("not_eligible", None),
+    ("no_analysis_deadline", _lane(conditional_lane="not_constructed")),
+])
+def test_a_producer_that_did_not_start_is_a_state_not_an_inconsistency(tmp_path, activation, lane):
+    off, on = _producer_trees(tmp_path)
+    off.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", lane=lane)
+    on.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", lane=lane, producer=_producer(activation))
+    report = ce.build_report(off.close(), on.close())
+
+    records = report["setting_records"]["treatment"]
+    assert records["ok"], records
+    assert records["concrete_record_inconsistencies"] == {}
+    assert records["concrete_record_states"][f"not_run:{activation}"] >= 1
+    assert ce.report_exit_code(report) == ce.EXIT_OK
+    facts = [f for f in ce.load_tree(on.root).facts.values() if f.key[1] == "z"][0]
+    assert ce.pair_funnel_class(facts) == ("producer_not_run", activation)
+
+
+def test_a_stopped_producer_and_a_refused_event_are_states(tmp_path):
+    off, on = _producer_trees(tmp_path)
+    nothing = _concrete(False, [], reasons=["concrete_replay_no_witness"])
+    for name in ("y", "z"):
+        off.pair(NEQ_SAMPLE, name, "N_B1", "O_B1", outcome="UNKNOWN", lane=_lane())
+    on.pair(NEQ_SAMPLE, "y", "N_B1", "O_B1", outcome="UNKNOWN", lane=_lane(conditional_lane="not_constructed"),
+            producer=_producer("run", stop="stopped_by_limitation"))
+    on.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", lane=_lane(conditional_lane="not_constructed"),
+            producer=_producer("run", artifact=nothing["artifact_digest"], published=False))
+    report = ce.build_report(off.close(), on.close())
+
+    records = report["setting_records"]["treatment"]
+    assert records["ok"], records
+    assert records["concrete_record_states"]["stopped:stopped_by_limitation"] == 1
+    assert records["concrete_record_states"]["event_unpublished"] == 1
+    funnel = report["funnel"]["pair_details"]
+    assert funnel["producer_stopped"] == {"stopped_by_limitation": 1}
+    assert funnel["producer_event_unpublished"] == {"refused": 1}
+
+
+def _inconsistent(tmp_path, *, lane, producer, column="auto", stage_on=True, conditional=None, rows=()):
+    off, on = _producer_trees(tmp_path)
+    off.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", lane=_lane())
+    on.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", lane=lane, producer=producer, column=column,
+            conditional=conditional, rows=rows, setting=None if stage_on else _setting(False))
+    return ce.build_report(off.close(), on.close())
+
+
+_RECORD = _concrete(False, [_replay("NO_EVIDENCE", "NO_DIFFERENCE_OBSERVED")])
+
+
+@pytest.mark.parametrize("lane,producer,name", [
+    # R did not start, yet the lane carries a replay record
+    (_lane(_RECORD), _producer("no_input"), "concrete_record_without_producer_run"),
+    # R ran and published its artifact; the lane reached the record but carries none
+    (_lane(conditional_lane="not_constructed"), _producer("run", artifact=_RECORD["artifact_digest"]),
+     "producer_artifact_absent_from_lane"),
+    # the lane's record is another artifact than R's
+    (_lane(_RECORD), _producer("run", artifact="f" * 64), "lane_record_is_not_producer_artifact"),
+    # the lane used an artifact whose record event was never published
+    (_lane(_RECORD), _producer("run", artifact=_RECORD["artifact_digest"], published=False),
+     "concrete_record_without_recorded_event"),
+    # the event was published, yet the lane did not find it in the sealed stream
+    (_lane(conditional_lane="not_constructed", concrete_not_in_stream=True),
+     _producer("run", artifact=_RECORD["artifact_digest"]), "published_event_not_in_sealed_stream"),
+    # R started but left neither an artifact nor a stop
+    (_lane(conditional_lane="not_constructed"), _producer("run"), "producer_run_without_artifact_or_stop"),
+    # R stopped before an artifact, yet the lane carries a replay record
+    (_lane(_RECORD), _producer("run", stop="failed"), "concrete_record_without_producer_artifact"),
+    # a stop recorded by an R that never started (only a failed activation may)
+    (_lane(), _producer("no_input", stop="failed"), "producer_stop_without_run"),
+    # an R that left an artifact and a stop other than the spent budget
+    (_lane(_RECORD), _producer("run", artifact=_RECORD["artifact_digest"], stop="failed"),
+     "producer_artifact_with_stop"),
+    # an activation outside the producer's vocabulary
+    (_lane(), _producer("started_somehow"), "producer_activation_unrecognised"),
+])
+def test_each_record_contradiction_fails_the_report(tmp_path, lane, producer, name):
+    report = _inconsistent(tmp_path, lane=lane, producer=producer)
+
+    records = report["setting_records"]["treatment"]
+    assert records["concrete_record_inconsistencies"] == {name: 1}
+    assert not records["ok"]
+    assert ce.report_exit_code(report) == ce.EXIT_INTEGRITY
+    assert report["funnel"]["pair_details"]["records_inconsistent"] == {name: 1}
+
+
+def test_a_spent_budget_leaves_an_artifact_and_a_stop(tmp_path):
+    spent = _concrete(False, [], reasons=["concrete_replay_budget_exhausted"])
+    report = _inconsistent(
+        tmp_path, lane=_lane(spent, conditional_lane="not_constructed"),
+        producer=_producer("run", artifact=spent["artifact_digest"], stop="budget_exhausted"),
+    )
+
+    assert report["setting_records"]["treatment"]["ok"]
+    assert ce.report_exit_code(report) == ce.EXIT_OK
+
+
+def test_an_evidence_column_must_be_named_by_an_issued_record(tmp_path):
+    reliance = _reliance()
+    stray = dict(_evidence(reliance).to_json())
+    # the column exists but the lane's record does not name it
+    report = _inconsistent(tmp_path, lane=_lane(_RECORD), producer=_producer("run", artifact=_RECORD["artifact_digest"]),
+                           column=stray)
+    assert report["setting_records"]["treatment"]["concrete_record_inconsistencies"] == {
+        "evidence_column_without_issued_record": 1}
+    assert report["integrity"]["treatment"]["failures"]["evidence_column_without_conditional"] == 1
+    assert ce.report_exit_code(report) == ce.EXIT_INTEGRITY
+
+
+def test_an_issued_record_without_its_column_fails_the_report(tmp_path):
+    confirmed = _concrete(True, [_replay("CONFIRMED", "INT")])
+    report = _inconsistent(tmp_path, lane=_lane(confirmed, conditional_lane="issued"),
+                           producer=_producer("run", artifact=confirmed["artifact_digest"]),
+                           column=None, conditional="NOT_EQ", rows=[_row(SAT)])
+
+    records = report["setting_records"]["treatment"]
+    assert records["concrete_record_inconsistencies"] == {"issued_record_without_evidence_column": 1}
+    assert report["integrity"]["treatment"]["failures"]["concrete_premises_without_evidence_column"] == 1
+    assert ce.report_exit_code(report) == ce.EXIT_INTEGRITY
+
+
+def test_a_tree_before_the_producer_still_needs_the_lanes_record(tmp_path):
+    off = TreeBuilder(tmp_path / "off", "none", "0")
+    on = TreeBuilder(tmp_path / "on", "witness_replay", "60")
+    _populate(off)
+    _populate(on)
+    off.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", lane=_lane())
+    # before #336 the stage ran inside the lane: a lane that ran without the record is broken
+    on.pair(NEQ_SAMPLE, "z", "N_B1", "O_B1", outcome="UNKNOWN", lane=_lane(conditional_lane="not_constructed"))
+    report = ce.build_report(off.close(), on.close())
+
+    assert report["setting_records"]["treatment"]["concrete_record_inconsistencies"] == {
+        "lane_without_concrete_record": 1}
+    assert ce.report_exit_code(report) == ce.EXIT_INTEGRITY
