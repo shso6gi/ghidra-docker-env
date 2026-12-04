@@ -266,9 +266,11 @@ def test_the_production_registry_declares_only_what_e4_added():
         "counterexample_partition_replay_ambiguous",
         "counterexample_replay_unproven",
         "loop_exact_summary_relation_unproven",
+        "pure_call_semantics_unproven",
         "recurrence_proposal_validation_unproven",
     )
     assert registry.guards_for("loop_summary_structure_correspondence_unproven") is None
+    assert registry.guards_for("callsite_correspondence_unproven") is None
 
 
 def test_a_declaration_is_validated():

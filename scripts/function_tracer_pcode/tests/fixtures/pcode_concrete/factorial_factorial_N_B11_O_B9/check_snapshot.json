@@ -1,0 +1,49 @@
+{
+ "binary1_name": "newV-mips64-clang-O2",
+ "binary2_name": "oldV-mips64-clang-O0",
+ "c_active_reason_ids": [
+  "counterexample_analysis_safety_unproven",
+  "counterexample_analysis_safety_unproven",
+  "counterexample_analysis_safety_unproven",
+  "counterexample_analysis_safety_unproven",
+  "counterexample_analysis_safety_unproven",
+  "counterexample_analysis_safety_unproven",
+  "counterexample_partition_replay_ambiguous",
+  "outcome_cfg_reachability_unproven",
+  "outcome_path_region_completeness_unproven",
+  "outcome_path_region_completeness_unproven",
+  "pure_call_semantics_unproven"
+ ],
+ "canonical_outcome": "UNKNOWN",
+ "conditional_outcome": "UNKNOWN",
+ "decisive_proof_kinds": [],
+ "decisive_proof_provenance_kind": null,
+ "error_kind": null,
+ "final_outcome": "UNKNOWN",
+ "function1_name": "factorial",
+ "function2_name": "factorial",
+ "identical_fast_path_disposition": null,
+ "is_equivalent": null,
+ "q_open_proof_kinds": [
+  "call_argument_relation",
+  "call_guard_relation",
+  "call_return_relation",
+  "callee_summary_semantic_proof",
+  "counterexample_safety",
+  "counterexample_safety",
+  "counterexample_safety",
+  "counterexample_safety",
+  "counterexample_safety",
+  "counterexample_safety",
+  "counterexample_safety",
+  "inline_region_semantic_proof",
+  "unary_outcome_cfg_reachability",
+  "unary_outcome_path_region_completeness",
+  "unary_outcome_path_region_completeness"
+ ],
+ "schema": "recorded-pcode-check-snapshot-v1",
+ "stage_path": [
+  "S_PAIRWISE",
+  "S_MONOLITHIC_FALLBACK"
+ ]
+}

@@ -191,6 +191,28 @@ def _loop_relation_retyped(target: str) -> Callable[[SimplePatcher, "Capture"], 
     return perturb
 
 
+def _call_eligibility_widened(patcher: SimplePatcher, capture: "Capture") -> None:
+    """Call-effect (``pure_call_semantics_unproven`` declared): every Phase 2 direct
+    call obligation is ineligible for one more reason -- its callee is not a total,
+    trap-free scalar function (``callee_not_total_trap_free_scalar_effect``, a
+    ``pure_call_semantics_unproven`` code).  The producer of the call-semantics rows
+    sees a callee it cannot model as a value function; the analyses are not touched."""
+    from scripts.function_tracer_pcode.proof.call_effect import obligations
+
+    original = obligations._phase2_direct_call_eligibility
+    extra = "callee_not_total_trap_free_scalar_effect"
+
+    def widened(obligation, left_by_id, right_by_id):
+        eligibility = original(obligation, left_by_id, right_by_id)
+        blockers = tuple(getattr(eligibility, "blockers", ()) or ())
+        if extra in blockers:
+            return eligibility
+        capture.notes.append("call_eligibility_widened")
+        return replace(eligibility, status="ineligible", blockers=blockers + (extra,))
+
+    patcher.setattr(obligations, "_phase2_direct_call_eligibility", widened)
+
+
 PERTURBATIONS: Mapping[str, Callable[[SimplePatcher, "Capture"], None]] = {
     "none": _none,
     "sat_unsafety_facts": _sat_unsafety_facts,
@@ -199,6 +221,7 @@ PERTURBATIONS: Mapping[str, Callable[[SimplePatcher, "Capture"], None]] = {
     "recurrence_proposal_altered": _recurrence_proposal_altered,
     "loop_relation_as_exact": _loop_relation_retyped(LOOP_EXACT_FALLBACK),
     "loop_relation_as_structure": _loop_relation_retyped(LOOP_STRUCTURE_FALLBACK),
+    "call_eligibility_widened": _call_eligibility_widened,
 }
 
 

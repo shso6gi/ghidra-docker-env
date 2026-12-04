@@ -55,6 +55,7 @@ from scripts.function_tracer_pcode.tests.unit.test_issue325_e4_sat_safety_migrat
 DECLARED = {
     "recurrence_proposal_validation_unproven": FactKind.LOOP_SUMMARY_VALIDITY,
     "loop_exact_summary_relation_unproven": FactKind.LOOP_SUMMARY_VALIDITY,
+    "pure_call_semantics_unproven": FactKind.CALL_EFFECT_SUMMARY,
 }
 
 #: Reasons of the same domains with a row in the verification runs that stay
@@ -99,6 +100,12 @@ def test_the_declaration_table():
     for reason, kind in DECLARED.items():
         assert registry.guards_for(reason) == frozenset({kind})
     assert set(DECLARED) <= production_reason_ids()
+
+
+def test_the_call_effect_declaration_names_its_evidence():
+    basis = {item.reason_id: item for item in PRODUCTION_GUARD_DECLARATIONS}["pure_call_semantics_unproven"].basis
+    assert "factorial_factorial_N_B11_O_B9" in basis and "test_issue325_e4_loop_call_metamorphic" in basis
+    assert "LEFT_PROGRAM_CODE" in basis and "PARAMETER_STORAGE" in basis
 
 
 def test_the_loop_declarations_name_their_evidence():

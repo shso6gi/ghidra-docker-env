@@ -16,9 +16,11 @@ What is asserted, per pair:
   whose two runs returned and gave the same registers (the SMT model's
   difference is not a behaviour) while the declared reason was the only row
   besides SAT-safety (``loopmult10_foo_N_B1_O_B1`` for the recurrence proposal,
-  ``barthe_f_N_B8_O_B1`` for the counted-loop relation);
+  ``barthe_f_N_B8_O_B1`` for the counted-loop relation,
+  ``factorial_factorial_N_B11_O_B9`` for the call semantics);
 * **the confirmed difference does not rely on it**: perturbing the producer
-  changes the rows (another closed form; the relation rows retyped) but not the
+  changes the rows (another closed form; the relation rows retyped; every direct
+  call ineligible as not total / trap-free) but not the
   analyses the concrete proof reads, and the pinned evidence is the same, digest
   for digest;
 * the lane: a declared row is ``DISJOINT`` for the concrete closure, an
@@ -66,6 +68,7 @@ CASES = {
     "loop5_f_N_B1_O_B1": (
         "loop_exact_summary_relation_unproven", ("loop_relation_as_exact", "loop_relation_as_structure"),
     ),
+    "factorial_factorial_N_B11_O_B9": ("pure_call_semantics_unproven", ("call_eligibility_widened",)),
 }
 #: case -> the reason whose SMT witness ran to equal registers (no confirmed difference)
 VALUE_MATCH_ONLY = {"barthe_f_N_B8_O_B1": "loop_exact_summary_relation_unproven"}
@@ -155,7 +158,8 @@ def test_the_recording_reproduces_the_production_rows(case, reports):
     assert reason in _blocking(report)
 
 
-@pytest.mark.parametrize("case", ["loopmult10_foo_N_B1_O_B1", "barthe_f_N_B8_O_B1"])
+@pytest.mark.parametrize("case", ["loopmult10_foo_N_B1_O_B1", "barthe_f_N_B8_O_B1",
+                                  "factorial_factorial_N_B11_O_B9"])
 def test_the_smt_side_needs_the_obligation(case, reports):
     """An SMT witness whose runs returned equal registers, while the declared reason was
     the only blocking row besides SAT-safety: the SMT model's difference was not real."""
@@ -202,6 +206,13 @@ def test_an_altered_closed_form_is_another_proposal(reports):
     assert _causes(report, reason) and not set(_causes(report, reason)) & set(_causes(baseline, reason))
 
 
+def test_a_widened_call_eligibility_is_another_call_semantics_row(reports):
+    baseline = reports[("factorial_factorial_N_B11_O_B9", "none")]
+    report = reports[("factorial_factorial_N_B11_O_B9", "call_eligibility_widened")]
+    reason = "pure_call_semantics_unproven"
+    assert _causes(report, reason) and _causes(report, reason) != _causes(baseline, reason)
+
+
 def test_retyping_the_relation_rows_moves_them_between_the_loop_reasons(reports):
     baseline = reports[("loop5_f_N_B1_O_B1", "none")]
     exact = reports[("loop5_f_N_B1_O_B1", "loop_relation_as_exact")]
@@ -219,6 +230,8 @@ CONDITIONAL = {
     ("loop5_f_N_B1_O_B1", "none"): "UNKNOWN",                  # the structure row is undeclared
     ("loop5_f_N_B1_O_B1", "loop_relation_as_exact"): "NOT_EQ",
     ("loop5_f_N_B1_O_B1", "loop_relation_as_structure"): "UNKNOWN",
+    ("factorial_factorial_N_B11_O_B9", "none"): "NOT_EQ",
+    ("factorial_factorial_N_B11_O_B9", "call_eligibility_widened"): "NOT_EQ",
 }
 
 
