@@ -440,6 +440,17 @@ BINARY_KEYS = frozenset({
 EQBENCH_KEYS = frozenset({"upstream_url", "commit"})
 TARGET_KEYS = frozenset({"function_name", "entry"})
 RECORDING_MODE_KEYS = frozenset({"identical_fast_path", "connector"})
+#: Issue #325 (E4 PR-B): ``recording_mode`` may also name how the recorder handed
+#: Ghidra objects to the analysis.  A recording without the key is ``interned``
+#: (one wrapper per Java object: ``a.getX() is a.getX()``); ``per_call`` hands out
+#: a fresh wrapper per access, as JPype does in production (equality and hash are
+#: still Java's ``equals`` / ``hashCode`` class), so analysis code that compares
+#: wrappers with ``is`` takes the production path.  The replay follows the mode.
+RECORDING_MODE_WRAPPER_KEY = "wrapper_identity"
+RECORDING_MODE_KEYS_WITH_WRAPPER = RECORDING_MODE_KEYS | {RECORDING_MODE_WRAPPER_KEY}
+WRAPPER_IDENTITY_INTERNED = "interned"
+WRAPPER_IDENTITY_PER_CALL = "per_call"
+WRAPPER_IDENTITIES = frozenset({WRAPPER_IDENTITY_INTERNED, WRAPPER_IDENTITY_PER_CALL})
 OBJECT_KEYS = frozenset({"kind", "eq_group", "members"})
 RAISES_KEYS = frozenset({"type", "message"})
 
@@ -451,6 +462,12 @@ ROOT_KEYS = frozenset({"program", "decompiler"})
 RECORDING_CONNECTORS = frozenset({"production"})
 
 _HEX = frozenset("0123456789abcdef")
+
+
+def wrapper_identity(header: Mapping[str, Any]) -> str:
+    """The recording's wrapper identity mode (``interned`` when the header does not name one)."""
+
+    return str(header["recording_mode"].get(RECORDING_MODE_WRAPPER_KEY, WRAPPER_IDENTITY_INTERNED))
 
 
 def _exact_keys(what: str, value: Any, allowed: frozenset) -> Mapping[str, Any]:
@@ -541,10 +558,19 @@ def _validate_header(header: Any) -> Mapping[str, Any]:
     _exact_str("target function name", target["function_name"])
     _exact_str("target entry", target["entry"])
 
+    raw_mode = header["recording_mode"]
     mode = _exact_keys(
-        "recorded fixture recording mode", header["recording_mode"],
-        RECORDING_MODE_KEYS,
+        "recorded fixture recording mode", raw_mode,
+        RECORDING_MODE_KEYS_WITH_WRAPPER
+        if isinstance(raw_mode, Mapping) and RECORDING_MODE_WRAPPER_KEY in raw_mode
+        else RECORDING_MODE_KEYS,
     )
+    if RECORDING_MODE_WRAPPER_KEY in mode:
+        wrapper = _exact_str("recording mode wrapper identity", mode[RECORDING_MODE_WRAPPER_KEY])
+        if wrapper not in WRAPPER_IDENTITIES:
+            raise RecordedFixtureInvalid(
+                "recording wrapper identity is not part of the schema: " + repr(wrapper)
+            )
     _exact_bool("recording mode identical fast path", mode["identical_fast_path"])
     connector = _exact_str("recording mode connector", mode["connector"])
     if connector not in RECORDING_CONNECTORS:

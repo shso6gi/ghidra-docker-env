@@ -139,9 +139,13 @@ def _simple_name(kind: str) -> str:
 class Recorder:
     """1 side 分の記録状態（object 表・同一性・同値類）。"""
 
-    def __init__(self, jpype: Any, side: str) -> None:
+    def __init__(self, jpype: Any, side: str, *, per_call_wrappers: bool = False) -> None:
         self._jpype = jpype
         self.side = side
+        # Issue #325 (E4 PR-B): ``per_call`` hands the analysis a fresh proxy per access
+        # (JPype's behaviour: wrappers of one Java object are equal but not ``is``)
+        self.per_call_wrappers = per_call_wrappers
+        self._fresh_proxies: List["RecordingProxy"] = []
         # identity 由来の raw 値を、関係を保ったまま surrogate へ写す台帳。
         self.identity_ledger = IdentitySurrogateLedger(side)
         self._Integer = jpype.JClass("java.lang.Integer")
@@ -200,6 +204,12 @@ class Recorder:
     def proxy_for(self, value: Any) -> "RecordingProxy":
         existing = self._identity.get(value)
         if existing is not None:
+            if self.per_call_wrappers:
+                fresh = RecordingProxy(self, int(existing), value)
+                # kept alive for the recording: a wrapper's ``id()`` is never reused, so
+                # analysis caches keyed by ``id()`` behave the same in the replay
+                self._fresh_proxies.append(fresh)
+                return fresh
             return self._proxies[int(existing)]
         index = len(self._entries)
         entry: Dict[str, Any] = {
@@ -938,6 +948,7 @@ def _header(
     *, side: str, fixture_id: str, binary_path: Path, binary_id: str,
     eqbench_root: Path, eqbench: Mapping[str, Any],
     function_name: str, entry: Optional[str], identical_fast_path: bool,
+    wrapper_identity: str = "interned",
     ghidra_version: str, pyghidra_version: str, analysis_source_digest: str,
     recording_commit: str, recording_dirty: bool,
 ) -> Dict[str, Any]:
@@ -967,6 +978,7 @@ def _header(
         "recording_mode": {
             "identical_fast_path": identical_fast_path,
             "connector": "production",
+            "wrapper_identity": wrapper_identity,
         },
     }
 
@@ -1076,7 +1088,7 @@ def record(args: argparse.Namespace) -> int:
             loaded = loader.__enter__()
             program = loaded.getPrimaryDomainObject()
             pyghidra.analyze(program)
-            recorder = Recorder(jpype, side)
+            recorder = Recorder(jpype, side, per_call_wrappers=args.wrapper_identity == "per_call")
             recorders[side] = recorder
             program_proxy = recorder.proxy_for(program)
             decompiler_class = jpype.JClass("ghidra.app.decompiler.DecompInterface")
@@ -1160,6 +1172,7 @@ def record(args: argparse.Namespace) -> int:
                 eqbench_root=eqbench_root, eqbench=eqbench,
                 function_name=args.function, entry=entries[side],
                 identical_fast_path=args.identical_fast_path,
+                wrapper_identity=args.wrapper_identity,
                 ghidra_version=ghidra_version, pyghidra_version=pyghidra_version,
                 analysis_source_digest=analysis_source_digest,
                 recording_commit=recording_commit, recording_dirty=recording_dirty,
@@ -1314,6 +1327,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--work-dir", default=None)
     parser.add_argument(
         "--identical-fast-path", choices=("on", "off"), default="off",
+    )
+    parser.add_argument(
+        "--wrapper-identity", choices=("interned", "per_call"), default="interned",
+        help=(
+            "how the recorder hands Ghidra objects to the analysis: one proxy per Java "
+            "object (interned, the historical default) or a fresh proxy per access "
+            "(per_call, JPype's production behaviour: equal but not `is`). Issue #325"
+        ),
     )
     parser.add_argument(
         "--concrete", action="store_true",
