@@ -295,6 +295,28 @@ _SAT_SAFETY_DECLARATION_BASIS = (
     "turns every blocker into the replay type backs it."
 )
 
+#: Where the evidence of a loop-summary declaration lives (Issue #325 E4 C3).
+_LOOP_SUMMARY_DECLARATION_BASIS = (
+    "E4 C3: the two loop obligations guarantee that a loop summary the SMT formula reads is the loop's "
+    "value -- a quarantined structural recurrence proposal is the loop's closed form "
+    "(recurrence_proposal_validation_unproven, checker.recurrence_stage), two counted-loop summaries "
+    "compute the same expression (loop_exact_summary_relation_unproven, "
+    "proof.strategies.pairwise_services.loop_summary).  A concrete difference executes the loops as "
+    "instructions and reads no summary.  A quarantined proposal's content never enters the returns, "
+    "the parameters or the return facts the concrete adapter reads; its presence only selects the "
+    "analysis path (no bounded refinement while it is open, analysis.returns.analyze_function), and "
+    "what that path yields is read as PARAMETER_STORAGE / RETURN_* facts the reliance records and the "
+    "runs re-check (an argument register left out is an undefined read, a refusal).  "
+    "Boundary: tests/unit/test_issue325_e4_scope_mechanism.py (no production code creates a "
+    "LOOP_SUMMARY_VALIDITY handle).  Representative pairs (natural: the row active, the concrete "
+    "difference confirmed after SMT witnesses whose runs returned equal registers): "
+    "tests/fixtures/pcode_concrete/loopmult10_foo_N_B1_O_B1, loop5_f_N_B1_O_B1.  Metamorphic: "
+    "tests/unit/test_issue325_e4_loop_call_metamorphic.py (an altered closed form, the relation "
+    "rows retyped: the analyses and the pinned evidence do not change).  Not declared: "
+    "loop_summary_structure_correspondence_unproven and summary_return_partition_totality_unproven "
+    "(no SMT witness of a pair whose only other rows are SAT-safety returned equal registers)."
+)
+
 #: The production declarations (Issue #325 E4; one domain per commit, each with
 #: the evidence the Issue's Must lists).  A reason without a declaration guards
 #: every fact.
@@ -309,6 +331,17 @@ PRODUCTION_GUARD_DECLARATIONS: Tuple[GuardDeclaration, ...] = tuple(
         "counterexample_analysis_safety_unproven",
         "counterexample_partition_replay_ambiguous",
         "counterexample_replay_unproven",
+    )
+) + tuple(
+    GuardDeclaration(
+        reason_id,
+        frozenset({FactKind.LOOP_SUMMARY_VALIDITY}),
+        basis=_LOOP_SUMMARY_DECLARATION_BASIS,
+        target_scope=GuardTargetScope.PAIR_WIDE,
+    )
+    for reason_id in (
+        "recurrence_proposal_validation_unproven",
+        "loop_exact_summary_relation_unproven",
     )
 )
 

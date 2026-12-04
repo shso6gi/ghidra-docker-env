@@ -1,0 +1,37 @@
+{
+ "binary1_name": "newV-arm64-gcc-O3",
+ "binary2_name": "oldV-arm64-clang-O0",
+ "c_active_reason_ids": [
+  "counterexample_analysis_safety_unproven",
+  "counterexample_analysis_safety_unproven",
+  "counterexample_partition_replay_ambiguous",
+  "loop_exact_summary_relation_unproven",
+  "outcome_path_region_completeness_unproven",
+  "outcome_path_region_completeness_unproven",
+  "outcome_path_region_completeness_unproven"
+ ],
+ "canonical_outcome": "UNKNOWN",
+ "conditional_outcome": null,
+ "decisive_proof_kinds": [],
+ "decisive_proof_provenance_kind": null,
+ "error_kind": null,
+ "final_outcome": "UNKNOWN",
+ "function1_name": "f",
+ "function2_name": "f",
+ "identical_fast_path_disposition": null,
+ "is_equivalent": null,
+ "q_open_proof_kinds": [
+  "counterexample_safety",
+  "counterexample_safety",
+  "counterexample_safety",
+  "loop_exact_guard_partition",
+  "unary_outcome_path_region_completeness",
+  "unary_outcome_path_region_completeness",
+  "unary_outcome_path_region_completeness"
+ ],
+ "schema": "recorded-pcode-check-snapshot-v1",
+ "stage_path": [
+  "S_PAIRWISE",
+  "S_MONOLITHIC_FALLBACK"
+ ]
+}

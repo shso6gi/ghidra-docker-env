@@ -1,0 +1,479 @@
+{
+ "analyzer_programs": [
+  "N_B8",
+  "O_B1"
+ ],
+ "schema": "recorded-pcode-analysis-snapshot-v1",
+ "sides": {
+  "N_B8": [
+   {
+    "analysis_notes": [],
+    "effect_summary": {
+     "effects": [],
+     "has_unsupported_call": false,
+     "incomplete_reasons": [],
+     "parameter_names": [
+      "param_1",
+      "param_2"
+     ],
+     "synthetic_expr": null,
+     "unsupported_call_sites": []
+    },
+    "entry_point": "00100000",
+    "expansion_budget_truncations": [],
+    "function_name": "f",
+    "incomplete_control_flow": false,
+    "parameters": [
+     {
+      "data_type": "int",
+      "index": 0,
+      "is_signed": true,
+      "name": "param_1",
+      "owner_entry_offset": 1048576,
+      "size": 4,
+      "storage": {
+       "base_register_name": "x0",
+       "base_register_size": 8,
+       "base_register_size_bits": 64,
+       "bit_offset_in_base": 0,
+       "is_register": true,
+       "offset": 16384,
+       "register_name": "w0",
+       "size": 4,
+       "size_bits": 32,
+       "space_name": "register"
+      }
+     },
+     {
+      "data_type": "int",
+      "index": 1,
+      "is_signed": true,
+      "name": "param_2",
+      "owner_entry_offset": 1048576,
+      "size": 4,
+      "storage": {
+       "base_register_name": "x1",
+       "base_register_size": 8,
+       "base_register_size_bits": 64,
+       "bit_offset_in_base": 0,
+       "is_register": true,
+       "offset": 16392,
+       "register_name": "w1",
+       "size": 4,
+       "size_bits": 32,
+       "space_name": "register"
+      }
+     }
+    ],
+    "program_is_big_endian": false,
+    "recovered_from_decompiler": false,
+    "return_abi_facts": {
+     "calling_convention": {
+      "source": "getModelName",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_calling_convention_v1",
+       "__cdecl"
+      ]
+     },
+     "declared_or_effective_return_type": {
+      "source": "ghidra_function_prototype_return_type",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_return_type_v1",
+       "/int",
+       4
+      ]
+     },
+     "return_storage_descriptor": {
+      "source": "ghidra_function_prototype.getReturnStorage",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_return_storage_v1",
+       [
+        [
+         "ghidra_return_storage_member_v1",
+         "register",
+         16384,
+         4
+        ]
+       ]
+      ]
+     },
+     "schema_version": 1
+    },
+    "return_type": "int",
+    "return_type_provenance": {
+     "counterpart_return_type": null,
+     "declared_return_type_width": 32,
+     "object_derived": true,
+     "resolved_return_override_source": null,
+     "return_type": "int",
+     "return_type_source": "decompiler_return_type",
+     "signature_hypothesis_phase": null
+    },
+    "returns": [
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 0,
+      "conditions": [
+       "(0 < param_1)",
+       "(not (1 != param_1))"
+      ],
+      "order_index": 0,
+      "pcode_identity": "00100054:t200",
+      "pcode_order": 1,
+      "pcode_time": 200,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "(0 + param_2)"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 20100,
+      "conditions": [
+       "(0 < param_1)",
+       "(not ((0 + 1) != param_1))"
+      ],
+      "order_index": 1,
+      "pcode_identity": "00100054:t82",
+      "pcode_order": 1,
+      "pcode_time": 82,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "(0 + param_2)"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 100,
+      "conditions": [
+       "(0 < param_1)",
+       "((0 + 1) != param_1)"
+      ],
+      "order_index": 2,
+      "pcode_identity": "00100054:t200",
+      "pcode_order": 1,
+      "pcode_time": 200,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "(0 + (phi_circular + 5))"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 200,
+      "conditions": [
+       "(0 < param_1)",
+       "((0 + 1) != param_1)"
+      ],
+      "order_index": 3,
+      "pcode_identity": "00100054:t200",
+      "pcode_order": 1,
+      "pcode_time": 200,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "((phi_circular + param_2) + param_2)"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 300,
+      "conditions": [
+       "(0 < param_1)",
+       "((0 + 1) != param_1)"
+      ],
+      "order_index": 4,
+      "pcode_identity": "00100054:t200",
+      "pcode_order": 1,
+      "pcode_time": 200,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "((phi_circular + param_2) + (phi_circular + 5))"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 400,
+      "conditions": [
+       "(0 < param_1)",
+       "((0 + 1) != param_1)"
+      ],
+      "order_index": 5,
+      "pcode_identity": "00100054:t200",
+      "pcode_order": 1,
+      "pcode_time": 200,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "((phi_circular + (phi_circular + 5)) + (phi_circular + 5))"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 10100,
+      "conditions": [
+       "(0 < param_1)",
+       "((0 + 1) != param_1)"
+      ],
+      "order_index": 6,
+      "pcode_identity": "00100054:t198",
+      "pcode_order": 1,
+      "pcode_time": 198,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "((0 + (phi_circular + 5)) + 10)"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 10200,
+      "conditions": [
+       "(0 < param_1)",
+       "((0 + 1) != param_1)"
+      ],
+      "order_index": 7,
+      "pcode_identity": "00100054:t198",
+      "pcode_order": 1,
+      "pcode_time": 198,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "(((phi_circular + param_2) + param_2) + 10)"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 10300,
+      "conditions": [
+       "(0 < param_1)",
+       "((0 + 1) != param_1)"
+      ],
+      "order_index": 8,
+      "pcode_identity": "00100054:t198",
+      "pcode_order": 1,
+      "pcode_time": 198,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "(((phi_circular + param_2) + (phi_circular + 5)) + 10)"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 10400,
+      "conditions": [
+       "(0 < param_1)",
+       "((0 + 1) != param_1)"
+      ],
+      "order_index": 9,
+      "pcode_identity": "00100054:t198",
+      "pcode_order": 1,
+      "pcode_time": 198,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "(((phi_circular + (phi_circular + 5)) + (phi_circular + 5)) + 10)"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100054",
+      "branch_index": 20000,
+      "conditions": [
+       "(not (0 < param_1))"
+      ],
+      "order_index": 10,
+      "pcode_identity": "00100054:t82",
+      "pcode_order": 1,
+      "pcode_time": 82,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "0"
+     }
+    ],
+    "schema": "recorded-pcode-analysis-snapshot-v1",
+    "signedness_result": {
+     "evidence_summary": {
+      "excluded_fastpath": 0,
+      "ignored": 0,
+      "signed_medium": 0,
+      "signed_strong": 0,
+      "unsigned": 0
+     },
+     "opcode_counts": {},
+     "signedness": "unknown"
+    },
+    "unknown_event_reasons": []
+   }
+  ],
+  "O_B1": [
+   {
+    "analysis_notes": [
+     "recurrence_proposal_quarantined:9889c2ece1584706f365d23cdf44812ddcaa13211f50ef08dc224e677ef35335"
+    ],
+    "effect_summary": {
+     "effects": [],
+     "has_unsupported_call": false,
+     "incomplete_reasons": [],
+     "parameter_names": [
+      "param_1",
+      "param_2"
+     ],
+     "synthetic_expr": null,
+     "unsupported_call_sites": []
+    },
+    "entry_point": "00100000",
+    "expansion_budget_truncations": [],
+    "function_name": "f",
+    "incomplete_control_flow": false,
+    "parameters": [
+     {
+      "data_type": "int",
+      "index": 0,
+      "is_signed": true,
+      "name": "param_1",
+      "owner_entry_offset": 1048576,
+      "size": 4,
+      "storage": {
+       "base_register_name": "x0",
+       "base_register_size": 8,
+       "base_register_size_bits": 64,
+       "bit_offset_in_base": 0,
+       "is_register": true,
+       "offset": 16384,
+       "register_name": "w0",
+       "size": 4,
+       "size_bits": 32,
+       "space_name": "register"
+      }
+     },
+     {
+      "data_type": "int",
+      "index": 1,
+      "is_signed": true,
+      "name": "param_2",
+      "owner_entry_offset": 1048576,
+      "size": 4,
+      "storage": {
+       "base_register_name": "x1",
+       "base_register_size": 8,
+       "base_register_size_bits": 64,
+       "bit_offset_in_base": 0,
+       "is_register": true,
+       "offset": 16392,
+       "register_name": "w1",
+       "size": 4,
+       "size_bits": 32,
+       "space_name": "register"
+      }
+     }
+    ],
+    "program_is_big_endian": false,
+    "recovered_from_decompiler": false,
+    "return_abi_facts": {
+     "calling_convention": {
+      "source": "getModelName",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_calling_convention_v1",
+       "__cdecl"
+      ]
+     },
+     "declared_or_effective_return_type": {
+      "source": "ghidra_function_prototype_return_type",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_return_type_v1",
+       "/int",
+       4
+      ]
+     },
+     "return_storage_descriptor": {
+      "source": "ghidra_function_prototype.getReturnStorage",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_return_storage_v1",
+       [
+        [
+         "ghidra_return_storage_member_v1",
+         "register",
+         16384,
+         4
+        ]
+       ]
+      ]
+     },
+     "schema_version": 1
+    },
+    "return_type": "int",
+    "return_type_provenance": {
+     "counterpart_return_type": null,
+     "declared_return_type_width": 32,
+     "object_derived": true,
+     "resolved_return_override_source": null,
+     "return_type": "int",
+     "return_type_source": "decompiler_return_type",
+     "signature_hypothesis_phase": null
+    },
+    "returns": [
+     {
+      "acceptance_status": null,
+      "address": "00100070",
+      "branch_index": 0,
+      "conditions": [
+       "(not (0 < param_1))"
+      ],
+      "order_index": 0,
+      "pcode_identity": "00100070:t92",
+      "pcode_order": 1,
+      "pcode_time": 92,
+      "return_kind": "phi_reachability_fallback",
+      "validation_blockers": [],
+      "value": "0"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100070",
+      "branch_index": 10,
+      "conditions": [
+       "(0 < param_1)"
+      ],
+      "order_index": 1,
+      "pcode_identity": "00100070:t92",
+      "pcode_order": 1,
+      "pcode_time": 92,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "(phi_circular + (0 + param_2))"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100070",
+      "branch_index": 20,
+      "conditions": [
+       "(0 < param_1)"
+      ],
+      "order_index": 2,
+      "pcode_identity": "00100070:t92",
+      "pcode_order": 1,
+      "pcode_time": 92,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "(phi_circular + (((phi_circular + 1) * 5) + param_2))"
+     }
+    ],
+    "schema": "recorded-pcode-analysis-snapshot-v1",
+    "signedness_result": {
+     "evidence_summary": {
+      "excluded_fastpath": 0,
+      "ignored": 0,
+      "signed_medium": 0,
+      "signed_strong": 0,
+      "unsigned": 0
+     },
+     "opcode_counts": {},
+     "signedness": "unknown"
+    },
+    "unknown_event_reasons": []
+   }
+  ]
+ }
+}

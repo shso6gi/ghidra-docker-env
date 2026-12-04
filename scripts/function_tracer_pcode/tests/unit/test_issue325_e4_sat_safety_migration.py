@@ -102,17 +102,28 @@ POOL = (
 # ------------------------------------------------------------- declarations
 
 
+def sat_only_registry():
+    """The registry AC11 is about: the production SAT-safety declarations alone (E4 C3 / C4
+    add other domains; ``test_issue325_e4_loop_call_declarations`` compares against this)."""
+    return SealedGuardRegistry.build(
+        [item for item in PRODUCTION_GUARD_DECLARATIONS if item.reason_id in SAT_SAFETY_TYPED_REASON_IDS],
+        known_reason_ids=production_reason_ids(),
+    )
+
+
 def test_the_sat_safety_domain_declares_smt_model_realizability_pair_wide():
-    declared = {item.reason_id: item for item in PRODUCTION_GUARD_DECLARATIONS}
     domain = {definition.reason_id for definition in SAT_SAFETY_REASON_REGISTRY.snapshot()}
+    declared = {item.reason_id: item for item in PRODUCTION_GUARD_DECLARATIONS if item.reason_id in domain}
     assert set(declared) == domain == set(SAT_SAFETY_TYPED_REASON_IDS)
     for item in declared.values():
         assert item.guards == frozenset({FactKind.SMT_MODEL_REALIZABILITY})
         assert item.target_scope is GuardTargetScope.PAIR_WIDE
         assert "AC11" in item.basis and "loopmult10_foo_N_B10_O_B10" in item.basis
     registry = production_guard_registry()
-    assert registry.declared_reason_ids() == tuple(sorted(domain))
+    assert domain <= set(registry.declared_reason_ids())
     assert set(declared) <= production_reason_ids()
+    for reason_id in domain:
+        assert registry.guards_for(reason_id) == frozenset({FactKind.SMT_MODEL_REALIZABILITY})
     for definition in SAT_SAFETY_REASON_REGISTRY.snapshot():
         # SAT-safety rows block the disequivalence side only: no EQ evidence is ever affected
         assert definition.decision_effect == "blocks_disequivalence"
@@ -263,6 +274,10 @@ def _subsets():
 
 
 def test_the_lane_decides_what_the_c2_lane_decided(artifacts, monkeypatch):
+    """Pinned with the SAT-safety declarations alone (the C2 contract AC11 reproduces); the
+    loop / call-effect declarations of E4 C3 / C4 are compared with this lane in
+    ``test_issue325_e4_loop_call_declarations``."""
+    sat_only = sat_only_registry()
     combos = 0
     differences = []
     for subset in _subsets():
@@ -277,10 +292,12 @@ def test_the_lane_decides_what_the_c2_lane_decided(artifacts, monkeypatch):
             if external is None and concrete is None:
                 continue
             combos += 1
-            new = issue_conditional_decision_with_scope(
-                unconditional_decision=decision, projection=projection,
-                artifact=external, result=result, concrete_artifact=concrete,
-            )
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(scope_module, "production_guard_registry", lambda: sat_only)
+                new = issue_conditional_decision_with_scope(
+                    unconditional_decision=decision, projection=projection,
+                    artifact=external, result=result, concrete_artifact=concrete,
+                )
             old, _old_projection, removed = _old_lane(decision, projection, result, external, concrete, monkeypatch)
             where = (subset, external_name, concrete_name)
             # the residual assumptions and the join are the old lane's
