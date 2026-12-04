@@ -478,7 +478,7 @@ result JSON carries the setting it actually ran under in
 `diagnostics.concrete_execution_setting` (a diagnostic, never a verdict input).
 
 `python3 -B -m scripts.function_tracer_pcode.reporting.concrete_evaluation --baseline <OFF
-tree> --treatment <ON tree> [--json R] [--pairs P.tsv] [--allow-difference NAME ...]`
+tree> --treatment <ON tree> [--json R] [--pairs P.tsv] [--spared S.tsv] [--allow-difference NAME ...]`
 compares two such runs: it first checks that they differ only in the concrete setting
 (source digest, analysis config, environment, pair set, per-pair binary sha256,
 completeness; exit 4 when not comparable, unless each difference is named), then that
@@ -496,7 +496,10 @@ Issue #325), why a replay established nothing, and the cost against the baseline
 blocked or spared a difference is read from the pair's own `conditional_obligation_scope`
 record and, when the record names the production guard registry, rebuilt with the
 authority's rule; the record, the rebuild and the conditional verdict must agree (exit 5
-otherwise). A conditional `NOT_EQ` is never counted as a `NOT_EQ`. The formal OFF / ON
+otherwise). `--spared` writes the tracking table of every treatment conditional `NOT_EQ` a
+declared row did not block: the spared causes and their guards, the reliance, the residual
+assumptions, the input's origin, values and validity level, the observation's elements and
+the runs. A conditional `NOT_EQ` is never counted as a `NOT_EQ`. The formal OFF / ON
 procedure is in `eval/README.md`.
 
 ### Measurement subset

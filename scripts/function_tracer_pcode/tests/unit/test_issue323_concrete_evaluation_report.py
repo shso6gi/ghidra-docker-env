@@ -426,6 +426,34 @@ def test_confirmed_pairs_held_back_are_broken_down_by_remaining_reason(trees):
     assert spared["by_label"]["Eq"] == {"pairs": 0, "function_pairs": 0}
 
 
+def test_the_spared_tracking_table_names_every_spared_not_eq(trees, tmp_path):
+    """Issue #325 AC15 (E4 PR-B): one row per conditional NOT_EQ a declared row did not
+    block -- the spared causes and their guards, the reliance, the residual assumptions,
+    the input (origin, values, V), the observation and the runs."""
+    baseline, treatment = (ce.load_tree(path) for path in trees)
+    rows = ce.spared_rows(treatment, baseline)
+    header = rows[0].split("\t")
+    assert tuple(header) == ce.SPARED_TSV_COLUMNS
+    body = [dict(zip(header, row.split("\t"))) for row in rows[1:]]
+    spared = ce.build_report(*trees)["blocked"]["spared"]
+    assert len(body) == spared["pairs"] == 2
+    registry = production_guard_registry()
+    for row in body:
+        assert row["spared_reasons"] == "counterexample_analysis_safety_unproven"
+        assert row["guards"] == "counterexample_analysis_safety_unproven=SMT_MODEL_REALIZABILITY"
+        assert row["spared_causes"].endswith(":DISJOINT")
+        assert row["record_registry"] == registry.digest[:16]
+        assert row["baseline_conditional"] in ("NONE", "UNKNOWN")
+        assert row["input_origin"] == "smt_witness"
+        assert row["relies_on"] and row["input_validity"].count("/") == 1
+    # the aggregates over the same pairs
+    assert sum(spared["input_validity"].values()) == spared["pairs"]
+    assert 0 <= spared["relies_on_type_hypothesis"] <= spared["pairs"]
+    out = tmp_path / "s.tsv"
+    assert ce.main(["--baseline", str(trees[0]), "--treatment", str(trees[1]), "--spared", str(out)]) == ce.EXIT_OK
+    assert out.read_text().splitlines() == rows
+
+
 def test_a_tree_written_before_e4_is_read_from_its_records_alone(tmp_path):
     """A tree whose records name another registry (before E4: SAT-safety rows were removed
     from the lane's projection) is read from the records without a rebuild, and gives the

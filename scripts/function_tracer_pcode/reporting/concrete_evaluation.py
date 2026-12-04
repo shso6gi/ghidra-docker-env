@@ -1162,6 +1162,9 @@ def blocked(tree: Tree) -> Dict[str, Any]:
     spared_reason_functions: Dict[str, Set[Tuple[str, str]]] = {}
     spared_causes: Counter = Counter()
     spared_origins: Counter = Counter()
+    spared_validity: Counter = Counter()
+    spared_premises: Counter = Counter()
+    spared_type_hypothesis = 0
     held = []
     for f in tree.facts.values():
         if not f.concrete_decisive:
@@ -1182,6 +1185,13 @@ def blocked(tree: Tree) -> Dict[str, Any]:
             spared_pairs.append(f)
             origin = ((f.evidence_core.get("difference") or {}).get("input") or {}).get("origin")
             spared_origins[origin or "unknown"] += 1
+            core = f.evidence_core
+            spared_validity[str((core.get("input_validity") or {}).get("level"))] += 1
+            for kind in sorted({str(item.get("kind")) for item in core.get("premises") or ()
+                                if isinstance(item, Mapping)}):
+                spared_premises[kind] += 1
+            if any(ref and ref[0] == "TYPE_HYPOTHESIS" for ref in (core.get("reliance") or {}).get("refs") or ()):
+                spared_type_hypothesis += 1
             for reason in sorted({reason for reason, _cause in reading.spared}):
                 spared_reasons[reason] += 1
                 spared_reason_functions.setdefault(reason, set()).add(f.function_pair)
@@ -1230,6 +1240,9 @@ def blocked(tree: Tree) -> Dict[str, Any]:
                                     "function_pairs": len(spared_reason_functions[reason])}
                            for reason, count in spared_reasons.most_common()},
             "input_origins": dict(sorted(spared_origins.items())),
+            "input_validity": dict(sorted(spared_validity.items())),
+            "residual_assumptions": dict(sorted(spared_premises.items())),
+            "relies_on_type_hypothesis": spared_type_hypothesis,
             "note": ("confirmed differences issued as conditional NOT_EQ while active rows of these reasons "
                      "were judged DISJOINT (non-applicability under the guard declarations), not discharged"),
         },
@@ -1448,6 +1461,91 @@ def pair_rows(baseline: Tree, treatment: Tree) -> List[str]:
     return rows
 
 
+#: The columns of the spared tracking table (Issue #325 AC15, E4 PR-B).
+SPARED_TSV_COLUMNS = (
+    "sample", "function", "left", "right", "label", "ground_truth", "baseline_conditional",
+    "spared_reasons", "spared_causes", "guards", "record_registry", "relies_on", "annotations",
+    "residual_assumptions", "input_origin", "input_values", "input_validity", "observation",
+    "observed_values", "terminations", "first_difference_bit", "value_class",
+)
+
+
+def _join(items: Iterable[Any]) -> str:
+    return ";".join(str(item) for item in items)
+
+
+def _observation_summary(observation: Mapping[str, Any]) -> str:
+    """``compared/range/verified`` and, per side, ``element=state/basis``."""
+    parts = [
+        f"compared={observation.get('compared_bits')}",
+        f"range={observation.get('difference_range')}",
+        f"verified={observation.get('verified_bits')}",
+        f"conflict={observation.get('conflict')}",
+    ]
+    for side in observation.get("sides") or ():
+        if not isinstance(side, Mapping):
+            continue
+        elements = ",".join(
+            f"{item.get('element')}={item.get('state')}/{item.get('basis')}"
+            for item in side.get("elements") or () if isinstance(item, Mapping)
+        )
+        parts.append(f"side{side.get('side')}[{side.get('register')}:{side.get('value_class')}:{elements}]")
+    return " ".join(parts)
+
+
+def spared_rows(tree: Tree, baseline: Optional[Tree] = None) -> List[str]:
+    """One TSV row per conditional NOT_EQ that a declared row did not block (Issue #325 AC15).
+
+    For each pair: the spared causes (reason, cause, basis ``DISJOINT``) and the
+    guards of their declarations, what the evidence relies on (kind / side /
+    slot) and its annotations, the residual assumptions (premise kinds), the
+    input's origin and values, its validity level (V) and basis, the
+    observation's elements per side, and the runs (observed values,
+    terminations, the first differing bit).  ``baseline_conditional`` is the
+    pair's conditional column in ``baseline`` (when given), so the table names
+    the transitions.
+    """
+    registry = production_guard_registry()
+    rows = ["\t".join(SPARED_TSV_COLUMNS)]
+    for key in sorted(tree.facts):
+        f = tree.facts[key]
+        if not f.concrete_decisive or f.conditional != OUTCOME_NOT_EQ:
+            continue
+        reading = scope_reading(f, registry)
+        if reading.status != "read" or not reading.spared or reading.blocking:
+            continue
+        core = f.evidence_core
+        difference = core.get("difference") or {}
+        validity = core.get("input_validity") or {}
+        reliance = core.get("reliance") or {}
+        reasons = sorted({reason for reason, _cause in reading.spared})
+        guards = []
+        for reason in reasons:
+            declared = registry.guards_for(reason)
+            guards.append(f"{reason}=" + ("?" if declared is None else ",".join(sorted(k.value for k in declared))))
+        before = baseline.facts.get(key) if baseline is not None else None
+        rows.append("\t".join((
+            *key, f.label, f.ground_truth or "",
+            "" if baseline is None else ("MISSING" if before is None else (before.conditional or "NONE")),
+            _join(reasons),
+            _join(f"{reason}:{cause[:16]}:DISJOINT" for reason, cause in sorted(reading.spared)),
+            _join(guards),
+            (reading.registry_digest or "")[:16],
+            _join("/".join(str(part) for part in ref) for ref in reliance.get("refs") or ()),
+            _join("/".join(str(part) for part in ref) for ref in reliance.get("annotations") or ()),
+            _join(sorted({str(item.get("kind")) for item in core.get("premises") or () if isinstance(item, Mapping)})),
+            str((difference.get("input") or {}).get("origin") or ""),
+            json.dumps((difference.get("input") or {}).get("values")),
+            f"{validity.get('level')}/{validity.get('basis')}",
+            _observation_summary(core.get("observation") or {}),
+            json.dumps(difference.get("observed_values")),
+            _join(str((item or {}).get("termination")) for item in difference.get("results") or ()),
+            str((difference.get("compared") or {}).get("first_difference_bit")),
+            str(difference.get("value_class") or ""),
+        )))
+    return rows
+
+
 def format_report(report: Mapping[str, Any]) -> str:
     lines = [f"concrete evaluation ({report['schema']})",
              f"  baseline : {report['baseline']}", f"  treatment: {report['treatment']}"]
@@ -1504,6 +1602,8 @@ def format_report(report: Mapping[str, Any]) -> str:
     sp = bl["spared"]
     lines.append(f"spared (non-applicability): {sp['pairs']} pairs / {sp['function_pairs']} function pairs; "
                  f"origins {sp['input_origins']}")
+    lines.append(f"  V {sp['input_validity']}; TYPE_HYPOTHESIS {sp['relies_on_type_hypothesis']}; "
+                 f"residual assumptions {sp['residual_assumptions']}")
     for reason, value in sp["per_reason"].items():
         lines.append(f"  {reason}: {value}")
     lines.append(f"funnel: {report['funnel']['pairs']}")
@@ -1522,6 +1622,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="result tree with them, otherwise run under the same conditions")
     parser.add_argument("--json", type=Path, default=None, help="write the report as JSON")
     parser.add_argument("--pairs", type=Path, default=None, help="write one TSV row per pair")
+    parser.add_argument("--spared", type=Path, default=None,
+                        help="write the spared tracking table: one TSV row per treatment conditional "
+                             "NOT_EQ a declared row did not block (Issue #325 AC15)")
     parser.add_argument("--allow-difference", action="append", default=[], metavar="NAME",
                         help="a condition check (by the name the report prints) whose difference "
                              "is accepted; repeat for each")
@@ -1544,6 +1647,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.json.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     if args.pairs is not None:
         args.pairs.write_text("\n".join(pair_rows(baseline, treatment)) + "\n", encoding="utf-8")
+    if args.spared is not None:
+        args.spared.write_text("\n".join(spared_rows(treatment, baseline)) + "\n", encoding="utf-8")
     sys.stdout.write(format_report(report))
     return report_exit_code(report)
 
