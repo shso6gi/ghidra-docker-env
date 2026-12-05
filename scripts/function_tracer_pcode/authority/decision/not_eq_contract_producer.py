@@ -142,8 +142,14 @@ def _conditional_records(
             artifact = getattr(result, "_conditional_external_artifact", None)
             if artifact is None or artifact.proof_kind != "CONDITIONAL_SAFE_COUNTEREXAMPLE":
                 raise ValueError("a conditional SMT NOT_EQ without its external-callee artifact")
-            ub = artifact.ub_constraint_binding
-            m2 = ub.to_json() if ub is not None else _m2_payload(None, None, "no_record_for_formula")
+            # the conditional lane keeps no model of its counterexample (its artifact
+            # carries the formula digest only), so the M2 record cannot be bound to
+            # the counterexample: UNBOUND, and the record claims nothing of M2
+            from scripts.function_tracer_pcode.proof.ub.binding import unbound_binding
+
+            m2 = unbound_binding(
+                artifact.formula_digest or "unknown", "conditional_lane_keeps_no_counterexample_model",
+            ).to_json()
             records.append(build_record(
                 lane=ContractLane.CONDITIONAL,
                 inputs=smt_inputs(

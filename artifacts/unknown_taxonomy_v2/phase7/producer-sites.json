@@ -1,5 +1,5 @@
 {
-  "manifest_digest": "a802f1a70ee2dd9c722274c00a9de71a1971aa5dc8f6283aa7c8b4a41d5dff67",
+  "manifest_digest": "ba2de4ed343f59f68927a7a8b986ce790a7aed8d9da125fd0adb377d2697a618",
   "manifest_kind": "unknown-taxonomy-v2-phase7-producer-sites-v2",
   "site_count": 34,
   "sites": [
@@ -492,7 +492,7 @@
       "line": 261,
       "path": "scripts/function_tracer_pcode/proof/strategies/pairwise_services/orchestration.py",
       "producer_site_manifest_id": "pairwise-cross-side-identity-veto",
-      "source_sha256": "5c25e6eb7e1bd390708c770dc0d6e891fb93de0c1969d217cc9134d1355ef166"
+      "source_sha256": "6ab379a1f4c2f21febe16a10896df3d320f9b184fb928176c8dabd3ab5f63d5d"
     },
     {
       "allowed_dispositions": [
@@ -551,7 +551,7 @@
       "line": 1106,
       "path": "scripts/function_tracer_pcode/proof/strategies/pairwise_services/orchestration.py",
       "producer_site_manifest_id": "pairwise-loop-fallback-blocker",
-      "source_sha256": "5c25e6eb7e1bd390708c770dc0d6e891fb93de0c1969d217cc9134d1355ef166"
+      "source_sha256": "6ab379a1f4c2f21febe16a10896df3d320f9b184fb928176c8dabd3ab5f63d5d"
     },
     {
       "allowed_dispositions": [
@@ -605,10 +605,10 @@
           "slot_semantics": "ALTERNATIVE_REASON_CHOICE"
         }
       ],
-      "line": 2216,
+      "line": 2219,
       "path": "scripts/function_tracer_pcode/authority/lifecycle/production_signals.py",
       "producer_site_manifest_id": "pairwise-loop-sat-safety-observed",
-      "source_sha256": "4de35c334982fc69bbeb21c7f300d19ff7eaf8f7d48a600d67a3c68ac518ad63"
+      "source_sha256": "be204a1320fdb684fb2b6b4c2114c662b3172686379f1ecbc802f85a10e0903f"
     },
     {
       "allowed_dispositions": [
@@ -682,10 +682,10 @@
           "slot_semantics": "ALTERNATIVE_REASON_CHOICE"
         }
       ],
-      "line": 2061,
+      "line": 2063,
       "path": "scripts/function_tracer_pcode/proof/strategies/pairwise_services/orchestration.py",
       "producer_site_manifest_id": "pairwise-pending-loop-blocker",
-      "source_sha256": "5c25e6eb7e1bd390708c770dc0d6e891fb93de0c1969d217cc9134d1355ef166"
+      "source_sha256": "6ab379a1f4c2f21febe16a10896df3d320f9b184fb928176c8dabd3ab5f63d5d"
     },
     {
       "allowed_dispositions": [
@@ -714,7 +714,7 @@
       "line": 1176,
       "path": "scripts/function_tracer_pcode/proof/strategies/pairwise_services/orchestration.py",
       "producer_site_manifest_id": "pairwise-readonly-correspondence-member",
-      "source_sha256": "5c25e6eb7e1bd390708c770dc0d6e891fb93de0c1969d217cc9134d1355ef166"
+      "source_sha256": "6ab379a1f4c2f21febe16a10896df3d320f9b184fb928176c8dabd3ab5f63d5d"
     },
     {
       "allowed_dispositions": [
@@ -743,7 +743,7 @@
       "line": 1153,
       "path": "scripts/function_tracer_pcode/proof/strategies/pairwise_services/orchestration.py",
       "producer_site_manifest_id": "pairwise-readonly-identity-blocker",
-      "source_sha256": "5c25e6eb7e1bd390708c770dc0d6e891fb93de0c1969d217cc9134d1355ef166"
+      "source_sha256": "6ab379a1f4c2f21febe16a10896df3d320f9b184fb928176c8dabd3ab5f63d5d"
     },
     {
       "allowed_dispositions": [
@@ -1203,10 +1203,10 @@
       "emitter": "emit_sat_safety_signal",
       "enclosing_function": "check",
       "expected_cause_slots": [],
-      "line": 1482,
+      "line": 1517,
       "path": "scripts/function_tracer_pcode/proof/strategies/monolithic.py",
       "producer_site_manifest_id": "safe-counterexample-monolithic-production",
-      "source_sha256": "e377586dff57e0178bc7ce03e0d0b740cdd6676f8503a58c665710063fcd46ae"
+      "source_sha256": "5d7bf95d163a2f9b407861ca4b98361c4bd6b6bc6cd4a502c9ee8ebd0e573cf7"
     },
     {
       "allowed_dispositions": [
@@ -1343,10 +1343,10 @@
       "emitter": "emit_sat_safety_completion_if_observed",
       "enclosing_function": "_complete_observed_sat_safety_in_transaction",
       "expected_cause_slots": [],
-      "line": 1806,
+      "line": 1809,
       "path": "scripts/function_tracer_pcode/authority/lifecycle/production_signals.py",
       "producer_site_manifest_id": "sat-safety-counterexample-bound-completed",
-      "source_sha256": "4de35c334982fc69bbeb21c7f300d19ff7eaf8f7d48a600d67a3c68ac518ad63"
+      "source_sha256": "be204a1320fdb684fb2b6b4c2114c662b3172686379f1ecbc802f85a10e0903f"
     }
   ]
 }

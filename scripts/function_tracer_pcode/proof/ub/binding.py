@@ -10,10 +10,12 @@ which UB constraints the formula builder put into that query, and nothing more:
   sides), as typed entries (``proof.ub.constraints.UbConstraintEntry``), never
   re-read from rendered text.
 * ``bind_ub_constraint_set`` -- binds a set to one executed query: the query's
-  ``formula_digest`` and a line-by-line check that every emitted assertion line
-  is a line of that query's text (an integrity check of the same object, not a
-  semantic reading of the formula).  A set that is not wholly in the query is
-  ``UNBOUND`` and claims nothing.
+  ``formula_digest`` must be the SHA-256 of the query text the solver was given
+  (checked here, not trusted), and every emitted assertion line must be a line
+  of that text (an integrity check of the same object, not a semantic reading of
+  the formula).  A set that is not wholly in the query, or a digest that is not
+  the text's, is ``UNBOUND`` and claims nothing.  The record names the query
+  path (``SmtQueryPath``) it was taken on.
 
 What the record may claim (user decision 2026-12-05, plan v2 §4.1.1):
 
@@ -92,6 +94,30 @@ class BindingState(str, Enum):
     UNBOUND = "UNBOUND"
 
 
+class SmtQueryPath(str, Enum):
+    """The production SAT query paths an M2 record is taken on (closed).
+
+    A committed counterexample names the formula its model was checked against:
+    the pairwise query itself, or -- on the monolithic paths -- the fixed-model
+    **replay** formula (``_TypedMonolithicCounterexampleEvidence.replay_formula``).
+    Both the queries and the replays are recorded, so the lookup by the committed
+    formula digest finds the record of the formula the model actually satisfied.
+    The conditional lane keeps no model of its counterexample and records none.
+    """
+
+    PAIRWISE_QUERY = "PAIRWISE_QUERY"
+    MONOLITHIC_QUERY = "MONOLITHIC_QUERY"
+    MONOLITHIC_REGION_QUERY = "MONOLITHIC_REGION_QUERY"
+    MONOLITHIC_REPLAY = "MONOLITHIC_REPLAY"
+    MONOLITHIC_REGION_REPLAY = "MONOLITHIC_REGION_REPLAY"
+
+
+def query_text_digest(formula_text: str) -> str:
+    """The formula digest of a production query: SHA-256 of the text given to the solver."""
+
+    return hashlib.sha256(formula_text.encode("utf-8")).hexdigest()
+
+
 def _digest(payload: Any) -> str:
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -154,6 +180,7 @@ class UbConstraintBinding:
 
     state: BindingState
     formula_digest: str
+    path: Optional[SmtQueryPath]
     constraint_set_digest: Optional[str]
     builder_version: str
     requested: Tuple[str, ...]
@@ -167,6 +194,7 @@ class UbConstraintBinding:
             "version": UB_CONSTRAINT_BINDING_VERSION,
             "state": self.state.value,
             "formula_digest": self.formula_digest,
+            "path": None if self.path is None else self.path.value,
             "constraint_set_digest": self.constraint_set_digest,
             "builder_version": self.builder_version,
             "requested": list(self.requested),
@@ -194,12 +222,15 @@ def _row_states(kinds: Mapping[str, Mapping[str, str]]) -> Dict[str, str]:
     return rows
 
 
-def unbound_binding(formula_digest: str, detail: str) -> UbConstraintBinding:
-    """A record that claims nothing (no set, or the set is not in the query)."""
+def unbound_binding(
+    formula_digest: str, detail: str, path: Optional[SmtQueryPath] = None,
+) -> UbConstraintBinding:
+    """A record that claims nothing (no set, the set is not in the query, no model ...)."""
 
     return UbConstraintBinding(
         state=BindingState.UNBOUND,
         formula_digest=formula_digest,
+        path=None if path is None else SmtQueryPath(path),
         constraint_set_digest=None,
         builder_version=UB_CONSTRAINT_BUILDER_VERSION,
         requested=(),
@@ -215,25 +246,30 @@ def bind_ub_constraint_set(
     *,
     formula_text: str,
     formula_digest: str,
+    path: SmtQueryPath,
 ) -> UbConstraintBinding:
     """Bind ``constraint_set`` to the executed query ``formula_text`` / ``formula_digest``.
 
-    Every emitted assertion line must be a line of the query (exact line
-    equality); otherwise the record is ``UNBOUND`` (fail closed).
+    ``formula_digest`` must be ``query_text_digest(formula_text)`` and every
+    emitted assertion line must be a line of the query (exact line equality);
+    otherwise the record is ``UNBOUND`` (fail closed).
     """
 
+    path = SmtQueryPath(path)
     if type(formula_digest) is not str or not formula_digest:
         raise TypeError("an M2 record binds to an exact formula digest")
     if constraint_set is None:
-        return unbound_binding(formula_digest, "no_constraint_set")
+        return unbound_binding(formula_digest, "no_constraint_set", path)
     if type(constraint_set) is not UbConstraintSet:
         raise TypeError("an M2 record binds an exact UbConstraintSet")
     if type(formula_text) is not str or not formula_text:
-        return unbound_binding(formula_digest, "no_formula_text")
+        return unbound_binding(formula_digest, "no_formula_text", path)
+    if query_text_digest(formula_text) != formula_digest:
+        return unbound_binding(formula_digest, "formula_digest_not_of_query_text", path)
     lines = set(formula_text.splitlines())
     missing = sum(1 for _side, entry in constraint_set.entries if entry.assertion not in lines)
     if missing:
-        return unbound_binding(formula_digest, f"constraint_lines_not_in_query:{missing}")
+        return unbound_binding(formula_digest, f"constraint_lines_not_in_query:{missing}", path)
     counts = constraint_set.kind_counts()
     kinds = {
         side: {
@@ -249,6 +285,7 @@ def bind_ub_constraint_set(
     return UbConstraintBinding(
         state=BindingState.BOUND,
         formula_digest=formula_digest,
+        path=path,
         constraint_set_digest=constraint_set.digest(),
         builder_version=constraint_set.builder_version,
         requested=tuple(sorted(constraint_set.requested)),
@@ -264,10 +301,12 @@ __all__ = [
     "KindState",
     "RowState",
     "SideLabel",
+    "SmtQueryPath",
     "U_RUN_ROWS",
     "UB_CONSTRAINT_BINDING_VERSION",
     "UbConstraintBinding",
     "UbConstraintSet",
     "bind_ub_constraint_set",
+    "query_text_digest",
     "unbound_binding",
 ]

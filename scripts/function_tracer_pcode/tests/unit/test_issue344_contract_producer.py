@@ -63,18 +63,28 @@ def _candidate(receipt="R" * 64, artifact="A" * 64, scope_kind="SAFE_COUNTEREXAM
     )
 
 
-def _session_with_commit(artifact="A" * 64, formula="F" * 64, record=True):
+QUERY = "(check-sat)"
+
+
+def _formula():
+    from scripts.function_tracer_pcode.proof.ub.binding import query_text_digest
+
+    return query_text_digest(QUERY)
+
+
+def _session_with_commit(artifact="A" * 64, formula=None, record=True):
     from scripts.function_tracer_pcode.authority.lifecycle import production_signals as signals
-    from scripts.function_tracer_pcode.proof.ub.binding import UbConstraintSet
+    from scripts.function_tracer_pcode.proof.ub.binding import SmtQueryPath, UbConstraintSet
     from scripts.function_tracer_pcode.proof.ub.constraints import UB_CONSTRAINT_KINDS
 
+    formula = formula or _formula()
     session = SimpleNamespace(domain_signal_state={})
     binding = signals.SatCounterexampleEvidenceBinding(formula, "M" * 64, "P" * 64, (0, 0))
     session.domain_signal_state[signals.SAFE_COUNTEREXAMPLE_COMMITTED_KEY] = signals.CommittedSafeCounterexample(artifact, binding)
     if record:
         signals.record_smt_ub_constraint_binding(
             UbConstraintSet.build(requested=UB_CONSTRAINT_KINDS, left=(), right=()),
-            formula_text="(check-sat)", formula_digest=formula, session=session,
+            formula_text=QUERY, formula_digest=formula, path=SmtQueryPath.PAIRWISE_QUERY, session=session,
         )
     return session
 
@@ -98,7 +108,8 @@ def test_producer_binds_the_main_smt_record_to_the_committed_counterexample_and_
     validate_column(payload)
     (record,) = payload["records"]
     assert record["lane"] == "UNCONDITIONAL"
-    assert record["binding"]["formula_digest"] == "F" * 64
+    assert record["binding"]["formula_digest"] == _formula()
+    assert record["inputs"]["m2"]["path"] == "PAIRWISE_QUERY"
     assert record["binding"]["proof_artifact_digest"] == "A" * 64
     assert record["binding"]["decision_receipt_digest"] == "D" * 64
     assert record["inputs"]["m2"]["state"] == "BOUND"
@@ -201,11 +212,8 @@ def test_producer_lists_the_declarations_that_spared_a_concrete_record():
 
 
 def test_producer_records_a_conditional_smt_counterexample_with_its_assumptions():
-    from scripts.function_tracer_pcode.proof.ub.binding import unbound_binding
-
     artifact = SimpleNamespace(
         proof_kind="CONDITIONAL_SAFE_COUNTEREXAMPLE", artifact_digest="A" * 64, formula_digest="F" * 64,
-        ub_constraint_binding=unbound_binding("F" * 64, "test"),
         assumption_set=(SimpleNamespace(kind=SimpleNamespace(value="EXTERNAL_CALLEE_SPEC")),),
     )
     built, state = _build_conditional(_conditional_result("CONDITIONAL_SAFE_COUNTEREXAMPLE", artifact=artifact))
@@ -214,5 +222,9 @@ def test_producer_records_a_conditional_smt_counterexample_with_its_assumptions(
     assert record["inputs"]["residual_assumptions"] == ["EXTERNAL_CALLEE_SPEC"]
     assert record["inputs"]["safety_basis"] == "CONDITIONAL_SAFETY_REASONS_EMPTY"
     assert record["validity"]["level"] == "V0"
+    # the lane keeps no model of its counterexample: M2 cannot be bound to it
+    assert record["inputs"]["m2"]["state"] == "UNBOUND"
+    assert record["inputs"]["m2"]["detail"] == "conditional_lane_keeps_no_counterexample_model"
+    assert record["validity"]["means"]["M2"] == "UNBOUND"
     built, state = _build_conditional(_conditional_result("CONDITIONAL_SAFE_COUNTEREXAMPLE"))
     assert built is None and state["state"] == "failed"

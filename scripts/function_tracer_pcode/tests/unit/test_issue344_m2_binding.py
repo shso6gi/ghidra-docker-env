@@ -1,8 +1,9 @@
 """Issue #344 (E5 PR-A): the M2 record of an SMT counterexample.
 
 * the builder's typed entries render exactly the lines it always emitted;
-* a constraint set binds to one executed query only when every emitted
-  assertion line is a line of that query (else ``UNBOUND``, claims nothing);
+* a constraint set binds to one executed query only when the formula digest is
+  the SHA-256 of that query's text and every emitted assertion line is a line of
+  it (else ``UNBOUND``, claims nothing); the record names its query path;
 * per research U_RUN row, M2 says at most "some forms constrained": no row is
   ever closed, so no SMT counterexample reaches V1 (user decision 2026-12-05);
 * the formula builder carries the set it emitted into the base context and the
@@ -22,10 +23,20 @@ from scripts.function_tracer_pcode.proof.ub.binding import (
     BindingState,
     KindState,
     RowState,
+    SmtQueryPath,
     U_RUN_ROWS,
     UbConstraintSet,
     bind_ub_constraint_set,
+    query_text_digest,
 )
+
+P = SmtQueryPath.PAIRWISE_QUERY
+
+
+def _bind(constraint_set, text, digest=None, path=P):
+    return bind_ub_constraint_set(
+        constraint_set, formula_text=text, formula_digest=digest or query_text_digest(text or "x"), path=path,
+    )
 from scripts.function_tracer_pcode.proof.ub.constraints import (
     UB_CONSTRAINT_KINDS,
     UbConstraintBuilder,
@@ -65,7 +76,7 @@ def test_bound_record_counts_kinds_per_side_and_never_closes_a_row():
     right = (_entry("shift_count", "c"),)
     constraint_set = UbConstraintSet.build(requested=UB_CONSTRAINT_KINDS, left=left, right=right)
     text = _formula(*(e.comment for e in left + right), *(e.assertion for e in left + right))
-    binding = bind_ub_constraint_set(constraint_set, formula_text=text, formula_digest="f" * 64)
+    binding = _bind(constraint_set, text)
     assert binding.state is BindingState.BOUND
     assert binding.kind_counts["LEFT"]["negate_min"] == 2
     assert binding.kinds["LEFT"]["shift_count"] == KindState.RECOGNIZED_NONE.value
@@ -75,19 +86,20 @@ def test_bound_record_counts_kinds_per_side_and_never_closes_a_row():
     assert binding.rows[UbKind.INTEGER_DIVISION.value] == RowState.NOT_SUPPORTED.value
     # no state of the vocabulary says "closed": M2 never closes a row here
     assert set(RowState) == {RowState.NOT_SUPPORTED, RowState.FORMS_NOT_RECOGNIZED, RowState.FORMS_CONSTRAINED}
-    assert binding.to_json()["formula_digest"] == "f" * 64
+    assert binding.to_json()["formula_digest"] == query_text_digest(text)
+    assert binding.to_json()["path"] == "PAIRWISE_QUERY"
 
 
 def test_no_recognized_form_is_not_absence():
     constraint_set = UbConstraintSet.build(requested=UB_CONSTRAINT_KINDS, left=(), right=())
-    binding = bind_ub_constraint_set(constraint_set, formula_text=_formula(), formula_digest="d" * 64)
+    binding = _bind(constraint_set, _formula())
     assert binding.state is BindingState.BOUND
     assert binding.rows[UbKind.SIGNED_OVERFLOW.value] == RowState.FORMS_NOT_RECOGNIZED.value
     assert binding.rows[UbKind.INTEGER_DIVISION.value] == RowState.NOT_SUPPORTED.value
 
 
 def test_not_requested_set_supports_nothing():
-    binding = bind_ub_constraint_set(UbConstraintSet.not_requested(), formula_text=_formula(), formula_digest="d" * 64)
+    binding = _bind(UbConstraintSet.not_requested(), _formula())
     assert binding.state is BindingState.BOUND
     assert set(binding.rows.values()) == {RowState.NOT_SUPPORTED.value}
     assert set(binding.kinds["LEFT"].values()) == {KindState.NOT_REQUESTED.value}
@@ -96,7 +108,7 @@ def test_not_requested_set_supports_nothing():
 def test_set_not_in_the_query_is_unbound():
     entry = _entry("negate_min")
     constraint_set = UbConstraintSet.build(requested=UB_CONSTRAINT_KINDS, left=(entry,), right=())
-    binding = bind_ub_constraint_set(constraint_set, formula_text=_formula(entry.comment), formula_digest="e" * 64)
+    binding = _bind(constraint_set, _formula(entry.comment))
     assert binding.state is BindingState.UNBOUND
     assert binding.detail.startswith("constraint_lines_not_in_query")
     assert binding.kinds == {}
@@ -104,11 +116,26 @@ def test_set_not_in_the_query_is_unbound():
 
 
 def test_missing_set_or_text_is_unbound():
-    assert bind_ub_constraint_set(None, formula_text=_formula(), formula_digest="e" * 64).state is BindingState.UNBOUND
+    assert _bind(None, _formula()).state is BindingState.UNBOUND
     empty = UbConstraintSet.not_requested()
-    assert bind_ub_constraint_set(empty, formula_text="", formula_digest="e" * 64).state is BindingState.UNBOUND
+    assert _bind(empty, "", "e" * 64).state is BindingState.UNBOUND
     with pytest.raises(TypeError):
-        bind_ub_constraint_set(empty, formula_text=_formula(), formula_digest="")
+        bind_ub_constraint_set(empty, formula_text=_formula(), formula_digest="", path=P)
+    with pytest.raises(ValueError):
+        bind_ub_constraint_set(empty, formula_text=_formula(), formula_digest="e" * 64, path="CONDITIONAL")
+
+
+def test_a_digest_that_is_not_the_query_texts_is_unbound():
+    """Positive control: the set is in the text, but the digest names another query."""
+
+    entry = _entry("negate_min")
+    constraint_set = UbConstraintSet.build(requested=UB_CONSTRAINT_KINDS, left=(entry,), right=())
+    text = _formula(entry.comment, entry.assertion)
+    assert _bind(constraint_set, text).state is BindingState.BOUND
+    other = _bind(constraint_set, text, query_text_digest(text + "\n"))
+    assert other.state is BindingState.UNBOUND
+    assert other.detail == "formula_digest_not_of_query_text"
+    assert other.to_json()["path"] == "PAIRWISE_QUERY"
 
 
 def test_builder_lines_are_the_entries_lines(monkeypatch):
@@ -141,28 +168,68 @@ def test_session_ledger_keeps_one_record_per_formula_and_respects_the_cap(monkey
     entry = _entry("negate_min")
     constraint_set = UbConstraintSet.build(requested=UB_CONSTRAINT_KINDS, left=(entry,), right=())
     text = _formula(entry.comment, entry.assertion)
-    signals.record_smt_ub_constraint_binding(constraint_set, formula_text=text, formula_digest="a" * 64, session=session)
-    first = signals.smt_ub_constraint_binding("a" * 64, session)
-    assert first.state is BindingState.BOUND
+    digest = query_text_digest(text)
+    record = signals.record_smt_ub_constraint_binding
+    record(constraint_set, formula_text=text, formula_digest=digest, path=P, session=session)
+    first = signals.smt_ub_constraint_binding(digest, session)
+    assert first.state is BindingState.BOUND and first.path is P
     # the same digest again keeps the first record
-    signals.record_smt_ub_constraint_binding(None, formula_text=text, formula_digest="a" * 64, session=session)
-    assert signals.smt_ub_constraint_binding("a" * 64, session) is first
-    # a failure to bind is recorded as UNBOUND, never raised into the proof path
-    signals.record_smt_ub_constraint_binding("not a set", formula_text=text, formula_digest="b" * 64, session=session)
+    record(None, formula_text=text, formula_digest=digest, path=P, session=session)
+    assert signals.smt_ub_constraint_binding(digest, session) is first
+    # a failure to bind (no set object, unknown path) is recorded as UNBOUND, never raised
+    record("not a set", formula_text=text, formula_digest="b" * 64, path=P, session=session)
     assert signals.smt_ub_constraint_binding("b" * 64, session).state is BindingState.UNBOUND
-    monkeypatch.setattr(signals, "MAX_SMT_UB_CONSTRAINT_BINDINGS", 2)
-    signals.record_smt_ub_constraint_binding(constraint_set, formula_text=text, formula_digest="c" * 64, session=session)
+    record(constraint_set, formula_text=text, formula_digest="e" * 64, path="NO_SUCH_PATH", session=session)
+    assert signals.smt_ub_constraint_binding("e" * 64, session).state is BindingState.UNBOUND
+    monkeypatch.setattr(signals, "MAX_SMT_UB_CONSTRAINT_BINDINGS", 3)
+    record(constraint_set, formula_text=text, formula_digest="c" * 64, path=P, session=session)
     assert signals.smt_ub_constraint_binding("c" * 64, session) is None
     # no active session: nothing is recorded, nothing raised
-    signals.record_smt_ub_constraint_binding(constraint_set, formula_text=text, formula_digest="d" * 64)
+    record(constraint_set, formula_text=text, formula_digest="d" * 64, path=P)
     assert signals.smt_ub_constraint_binding("d" * 64, session) is None
 
 
-def test_conditional_artifact_keeps_the_m2_record_outside_its_digest():
-    from scripts.function_tracer_pcode.proof.conditional_lane import ConditionalProofArtifact
+def test_a_monolithic_counterexample_records_m2_on_its_replay_formula(monkeypatch):
+    """The committed formula of a monolithic NOT_EQ is the fixed-model replay: M2 is taken on it."""
 
-    payload_keys = set(ConditionalProofArtifact.artifact_payload.__code__.co_names)
-    assert "ub_constraint_binding" not in payload_keys
+    import hashlib
+
+    from scripts.function_tracer_pcode.authority.lifecycle import production_signals as signals
+    from scripts.function_tracer_pcode.proof.strategies import monolithic
+
+    session = SimpleNamespace(domain_signal_state={})
+    monkeypatch.setattr(signals, "active_production_pilot_session", lambda: session)
+    entry = _entry("negate_min")
+    constraint_set = UbConstraintSet.build(requested=UB_CONSTRAINT_KINDS, left=(entry,), right=())
+    replay = _formula(entry.comment, entry.assertion, "(assert (= p_1 (_ bv7 32)))")
+    contract = SimpleNamespace(
+        formula_digest=hashlib.sha256(replay.encode("utf-8")).hexdigest(), model_digest="m" * 64,
+        fixed_model_assertion_digest="x" * 64, census_digest="c" * 64,
+    )
+    evidence = monolithic._TypedMonolithicCounterexampleEvidence(
+        SimpleNamespace(census_digest="c" * 64), "m" * 64, "x" * 64, replay,
+        SimpleNamespace(contract=contract),
+    )
+    evidence.record_replay_m2(constraint_set, SmtQueryPath.MONOLITHIC_REPLAY)
+    recorded = signals.smt_ub_constraint_binding(contract.formula_digest, session)
+    assert recorded.state is BindingState.BOUND
+    assert recorded.path is SmtQueryPath.MONOLITHIC_REPLAY
+    # a replay whose base context did not emit the set's lines is UNBOUND
+    other = _formula("(assert (= p_1 (_ bv7 32)))")
+    contract_other = SimpleNamespace(**{**vars(contract), "formula_digest": hashlib.sha256(other.encode()).hexdigest()})
+    monolithic._TypedMonolithicCounterexampleEvidence(
+        SimpleNamespace(census_digest="c" * 64), "m" * 64, "x" * 64, other, SimpleNamespace(contract=contract_other),
+    ).record_replay_m2(constraint_set, SmtQueryPath.MONOLITHIC_REGION_REPLAY)
+    assert signals.smt_ub_constraint_binding(contract_other.formula_digest, session).state is BindingState.UNBOUND
+
+
+def test_the_conditional_lane_records_no_m2():
+    """The conditional lane keeps no model of its counterexample: no M2 record is taken there."""
+
+    from scripts.function_tracer_pcode.proof import conditional_lane
+
+    assert not hasattr(conditional_lane.ConditionalProofArtifact, "ub_constraint_binding")
+    assert "CONDITIONAL" not in {path.value for path in SmtQueryPath}
 
 
 def _builder_analysis(name, value, *conditions):
@@ -195,7 +262,7 @@ def test_formula_builder_carries_the_set_it_put_into_the_header():
     assert constraint_set.requested == frozenset(UB_CONSTRAINT_KINDS)
     header = set(ctx["header_lines"])
     assert all(entry.assertion in header for _side, entry in constraint_set.entries)
-    binding = bind_ub_constraint_set(constraint_set, formula_text="\n".join(ctx["header_lines"]), formula_digest="0" * 64)
+    binding = _bind(constraint_set, "\n".join(ctx["header_lines"]))
     assert binding.state is BindingState.BOUND
     off = FormulaBuilder(debug=False, exclude_ub=False).build_base_context(left, right, input_correspondence=relation)
     assert off["ub_constraint_set"] == UbConstraintSet.not_requested()

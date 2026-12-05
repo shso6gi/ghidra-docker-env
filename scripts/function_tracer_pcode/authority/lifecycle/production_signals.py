@@ -597,13 +597,16 @@ def record_smt_ub_constraint_binding(
     *,
     formula_text: str,
     formula_digest: str,
+    path: Any,
     session: Any = None,
 ) -> None:
-    """SAT になった query の M2 の記録を残す（Issue #344）。判定・stream には触れない。
+    """SAT になった query（または固定 model の replay）の M2 の記録を残す（Issue #344）。
 
-    active な production session が無ければ何もしない（記録が無い = 結び付かない）。
-    同じ ``formula_digest`` の記録は最初のものを残す（同じ text の query）。
-    記録の構築の失敗は、その query を「結び付かない」として残す（proof の経路に例外を返さない）。
+    判定・stream には触れない。active な production session が無ければ何もしない
+    （記録が無い = 結び付かない）。同じ ``formula_digest`` の記録は最初のものを残す
+    （digest は query text の SHA-256 なので同じ text）。記録の構築の失敗は、その query を
+    「結び付かない」として残す（proof の経路に例外を返さない）。``path`` は
+    ``proof.ub.binding.SmtQueryPath``（記録を取った経路）。
     """
     from scripts.function_tracer_pcode.proof.ub.binding import (
         bind_ub_constraint_set,
@@ -623,7 +626,7 @@ def record_smt_ub_constraint_binding(
         return
     try:
         binding = bind_ub_constraint_set(
-            constraint_set, formula_text=formula_text, formula_digest=formula_digest,
+            constraint_set, formula_text=formula_text, formula_digest=formula_digest, path=path,
         )
     except (TypeError, ValueError) as exc:
         binding = unbound_binding(formula_digest, f"binding_failed:{type(exc).__name__}")

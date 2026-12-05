@@ -1539,11 +1539,13 @@ def _impl_check(
                     from scripts.function_tracer_pcode.authority.lifecycle.production_signals import (
                         record_smt_ub_constraint_binding,
                     )
+                    from scripts.function_tracer_pcode.proof.ub.binding import SmtQueryPath
 
                     record_smt_ub_constraint_binding(
                         base_ctx.get("ub_constraint_set"),
                         formula_text=query_text,
                         formula_digest=formula_digest,
+                        path=SmtQueryPath.PAIRWISE_QUERY,
                     )
                 query_binding_evidence = projection_binding_evidence_from_query(
                     query_text
