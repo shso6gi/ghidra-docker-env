@@ -524,6 +524,25 @@ decision and conditional receipts, the obligation scopes, the decisive receipts,
 counterexample replays, the evidence column and the guard registry -- recomputing the sparing
 declarations and the EQ side instead of reading them from the record.
 
+Promotion of a concrete counterexample to the main verdict (Issue #344 PR-B,
+`authority/decision/not_eq_promotion.py`) is **off** by default (`--concrete-main-promotion
+off`). The runners refuse `EQBENCH_CONCRETE_MAIN_PROMOTION=on` before any pair runs (exit 1):
+binding the setting into the execution identity (E6) is only a precondition, an evaluation run
+with it on needs the plan v2.3 §3.2 start conditions and the user's approval, and production
+promotion is E7. With it on (CLI / recorded replay / unit only), the record R left in the sealed
+stream is judged after the seal and before the decision: it becomes a `CONCRETE_COUNTEREXAMPLE`
+receipt only when every condition the contract version requires is `ESTABLISHED` (the one
+requirement set, `PROMOTION_REQUIRED_CONDITIONS`) and every residual assumption is covered
+(`RESIDUAL_ASSUMPTION_COVERAGE`); no current production input meets them, and a failure is a
+refusal. A promoted receipt is an adoption candidate; the main lane's scope decides whether it
+is decisive (a row spared only by a declaration admitted for the conditional lane blocks it).
+The canonical bundle carries the judgment (`concrete_promotion_authority`, only on) and its
+replay derives it again; the R event keeps no `decision_effect`. An EQ closure and a concrete
+NOT_EQ in one lane are classified (`authority/decision/contradiction.py`: A ERROR, B1 the EQ
+stands, B2 / C UNKNOWN, any check not evaluable or premise unregistered is C); off, the
+conditional lane records the class and keeps ERROR. `NO_EQ_SIDE_EVIDENCE` is required, so in
+the main lane a promoted receipt never meets an EQ closure under contract v1.
+
 ### Measurement subset
 
 `scripts/function_tracer_pcode/reporting/eqbench_subset.json` fixes a small
