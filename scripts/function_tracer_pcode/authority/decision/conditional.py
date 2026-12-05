@@ -170,10 +170,18 @@ class ConditionalFinalizationAuthority:
     #: producer recorded nothing, i.e. every fact.  The SMT kinds always rely on
     #: every fact, whatever is passed here.
     concrete_reliance: Optional[ReliesOn] = None
+    #: Issue #344 (E5 PR-B): the classification of a conditional EQ closure / concrete
+    #: NOT_EQ pair (``contradiction.ContradictionClassification``), recorded whenever
+    #: both are decisive; ``apply_contradiction`` (the promotion setting on) makes it
+    #: decide the column, otherwise the pair is ERROR as before (Q2 = (a))
+    contradiction: Any = None
+    apply_contradiction: bool = False
 
     def __post_init__(self) -> None:
         if self.concrete_reliance is not None and type(self.concrete_reliance) is not ReliesOn:
             raise TypeError("a concrete reliance is an exact ReliesOn")
+        if type(self.apply_contradiction) is not bool:
+            raise TypeError("apply_contradiction is an exact bool")
         if type(self.unconditional_decision) is not DecisionReceipt:
             raise TypeError("the conditional lane requires the unconditional DecisionReceipt")
         if type(self.lifecycle_projection) is not VerifiedLifecycleProjection:
@@ -529,6 +537,10 @@ class ConditionalDecisionFinalization:
 
     receipt: "ConditionalDecisionReceipt"
     obligation_scope: ObligationScopeRecord
+    #: Issue #344: the classification of a conditional EQ / concrete NOT_EQ pair, when
+    #: there was one (recorded off; applied on), and whether it decided the column
+    contradiction: Any = None
+    contradiction_applied: bool = False
 
 
 def finalize_conditional_decision(
@@ -597,7 +609,35 @@ def finalize_conditional_decision_with_scope(
     if len(kinds) != len(set(kinds)):
         malformed = True
     has_eq = ConditionalDecisiveProofKind.CONDITIONAL_EQ_CLOSURE in kinds
-    has_not_eq = any(kind in CONDITIONAL_NOT_EQ_PROOF_KINDS for kind in kinds)
+    has_smt_not_eq = ConditionalDecisiveProofKind.CONDITIONAL_SAFE_COUNTEREXAMPLE in kinds
+    has_concrete = ConditionalDecisiveProofKind.CONDITIONAL_CONCRETE_COUNTEREXAMPLE in kinds
+    has_not_eq = has_smt_not_eq or has_concrete
+    # Issue #344 (E5 PR-B): a conditional EQ closure and a concrete NOT_EQ (and no SMT
+    # NOT_EQ, whose pair with an EQ stays ERROR) are classified; the class decides the
+    # column only with the setting on, otherwise it is recorded and the pair is ERROR
+    from scripts.function_tracer_pcode.authority.decision.contradiction import (
+        ContradictionClass,
+        ContradictionClassification,
+        classify_contradiction_safely,
+    )
+
+    classification = authority.contradiction
+    if classification is not None and type(classification) is not ContradictionClassification:
+        malformed = True
+        classification = None
+    eq_concrete_pair = has_eq and has_concrete and not has_smt_not_eq
+    if eq_concrete_pair and classification is None:
+        classification = classify_contradiction_safely(lambda: ())
+    if not eq_concrete_pair:
+        classification = None
+    contradiction_applied = eq_concrete_pair and authority.apply_contradiction
+    concrete_dropped = contradiction_applied and classification.klass is ContradictionClass.B1
+    contradiction_error = contradiction_applied and classification.klass is ContradictionClass.A
+    contradiction_unknown = contradiction_applied and classification.klass in (
+        ContradictionClass.B2, ContradictionClass.C,
+    )
+    if concrete_dropped:
+        has_not_eq = has_smt_not_eq
     active = projection.c_active_base
     try:
         evidence = tuple(
@@ -612,6 +652,10 @@ def finalize_conditional_decision_with_scope(
             )
             for receipt in authority.conditional_decisive_proof_receipts
             if isinstance(receipt.proof_kind, ConditionalDecisiveProofKind)
+            and not (
+                concrete_dropped
+                and receipt.proof_kind is ConditionalDecisiveProofKind.CONDITIONAL_CONCRETE_COUNTEREXAMPLE
+            )
         )
     except (TypeError, ValueError):
         # A receipt that cannot name itself already failed validate() (ERROR).
@@ -634,8 +678,10 @@ def finalize_conditional_decision_with_scope(
         # projection of one lifecycle (ERROR); record the rows without evidence
         malformed = True
         scope = _scope(())
-    if malformed or (has_eq and has_not_eq):
+    if malformed or contradiction_error or (has_eq and has_not_eq and not contradiction_applied):
         conditional_outcome = Outcome.ERROR
+    elif contradiction_unknown:
+        conditional_outcome = Outcome.UNKNOWN
     elif has_eq:
         conditional_outcome = (
             Outcome.EQUIVALENT if scope.side_decisive(DecisionSide.EQUIVALENCE)
@@ -661,6 +707,9 @@ def finalize_conditional_decision_with_scope(
     }
     if scope.bound_to_receipt:
         authority_input["obligation_scope_digest"] = scope.record_digest
+    if contradiction_applied:
+        # Issue #344: the receipt commits to the classification it applied (only on)
+        authority_input["contradiction_classification_digest"] = classification.digest
     input_digest = authority_digest(authority_input)
     receipt_digest = authority_digest(
         {
@@ -686,4 +735,4 @@ def finalize_conditional_decision_with_scope(
         _factory_token=_CONDITIONAL_DECISION_FACTORY_TOKEN,
     )
     receipt.validate()
-    return ConditionalDecisionFinalization(receipt, scope)
+    return ConditionalDecisionFinalization(receipt, scope, classification, contradiction_applied)

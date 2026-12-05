@@ -331,6 +331,38 @@ class ReliesOn:
         """閉包の digest（記録・照合用。等しさは ``refs`` と ``basis`` で決める）。"""
         return _digest(self.to_json())
 
+    @classmethod
+    def from_json(cls, payload: Any) -> "ReliesOn":
+        """``to_json`` の厳密な読み手（Issue #344 E5 PR-B: 保存した証拠の閉包を再構成する）。
+
+        key の集合・schema・basis・参照の語彙を検査し、書いた形と完全に一致しなければ
+        ``ValueError``（読めない閉包を推測で補わない）。``ALL_FACTS`` / ``UNKNOWN_PROVENANCE``
+        でも、記録した参照と理由をそのまま戻す。
+        """
+        if not isinstance(payload, Mapping) or set(payload) != {"schema", "basis", "refs", "unrecorded_sites"}:
+            raise ValueError("a fact reliance record carries exactly schema, basis, refs and unrecorded_sites")
+        if payload["schema"] != RELIES_ON_SCHEMA:
+            raise ValueError(f"not a {RELIES_ON_SCHEMA} record")
+        try:
+            basis = RelianceBasis(payload["basis"])
+            refs = []
+            for item in payload["refs"]:
+                if not isinstance(item, (list, tuple)) or len(item) != 3:
+                    raise ValueError("a fact reference is [kind, side, slot]")
+                refs.append(FactRef(FactKind(item[0]), FactTarget(FactSide(item[1]), FactSlot(item[2]))))
+        except (TypeError, KeyError) as exc:
+            raise ValueError(f"unreadable fact reliance record: {exc}") from exc
+        sites = payload["unrecorded_sites"]
+        if not isinstance(sites, (list, tuple)) or any(type(site) is not str or not site for site in sites):
+            raise ValueError("unrecorded sites are non-empty strings")
+        if basis is RelianceBasis.CLOSURE and sites:
+            raise ValueError("a closure records no unrecorded site")
+        reliance = cls(basis, refs, tuple(sites), _token=_RELIES_ON_FACTORY_TOKEN)
+        if reliance.to_json() != {**payload, "refs": [list(item) for item in payload["refs"]],
+                                  "unrecorded_sites": list(sites)}:
+            raise ValueError("a fact reliance record is not in its written form")
+        return reliance
+
 
 __all__ = [
     "CONCRETE_FACT_KINDS",

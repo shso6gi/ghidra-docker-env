@@ -140,12 +140,33 @@ def build_candidate_projection(
     error_receipts: Sequence[ErrorReceipt] = (),
     retry_fallback_projection: Any = (),
     cli_batch_projection: Any = (),
+    concrete_receipt: Any = None,
+    concrete_reliance: Any = None,
+    contradiction: Any = None,
 ) -> CandidateDecisionProjection:
+    """The candidate decision of one replayed stream.
+
+    ``concrete_receipt`` (Issue #344, E5 PR-B) is the ``CONCRETE_COUNTEREXAMPLE``
+    receipt the promotion judgment admitted (``not_eq_promotion``), with its
+    evidence's closure ``concrete_reliance``; it has no decisive event of its own,
+    so it is checked by the caller against the stream's one R record and is not
+    part of the stream's decisive bindings here.  ``contradiction`` is the
+    classification of an EQ_CLOSURE / concrete pair.  All three are ``None`` by
+    default (the decision is the stream's alone).
+    """
     reduction.snapshot.validate()
     reduction.projection.validate()
     if reduction.projection.snapshot_digest != reduction.snapshot.snapshot_digest:
         raise ValueError("candidate lifecycle projection is not bound to its snapshot")
     decisive = tuple(decisive_proof_receipts)
+    stream_decisive = decisive
+    if concrete_receipt is not None:
+        if (
+            type(concrete_receipt) is not DecisiveProofReceipt
+            or concrete_receipt.proof_kind is not DecisiveProofKind.CONCRETE_COUNTEREXAMPLE
+        ):
+            raise ValueError("a promoted concrete receipt is an exact CONCRETE_COUNTEREXAMPLE receipt")
+        decisive = (*decisive, concrete_receipt)
     timeouts = tuple(terminal_timeout_receipts)
     errors = tuple(error_receipts)
     malformed = False
@@ -154,9 +175,13 @@ def build_candidate_projection(
         DecisiveProofKind.EQ_CLOSURE: "EQ_CLOSURE",
         DecisiveProofKind.SAFE_COUNTEREXAMPLE: "COUNTEREXAMPLE",
     }
+    malformed = malformed or any(
+        receipt.proof_kind not in event_type_for_kind for receipt in stream_decisive
+    )
     receipt_proof_bindings = tuple(
         (event_type_for_kind[receipt.proof_kind], receipt.proof_artifact_digest)
-        for receipt in decisive
+        for receipt in stream_decisive
+        if receipt.proof_kind in event_type_for_kind
     )
     # Decisive stream authority is not optional evidence: it must be transferred
     # losslessly to receipts.  Counter retains duplicate events so callers cannot
@@ -185,6 +210,8 @@ def build_candidate_projection(
         terminal_timeout_receipts=timeouts,
         error_receipts=errors,
         malformed_authority=malformed,
+        concrete_reliance=concrete_reliance,
+        contradiction=contradiction,
     ))
     decision = finalization.receipt
     occurrence_by_id = {

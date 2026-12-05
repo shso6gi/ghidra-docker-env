@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Tuple
+from typing import Any, Tuple
 
 from scripts.function_tracer_pcode.authority.contracts import (
     Outcome,
@@ -23,6 +23,15 @@ from scripts.function_tracer_pcode.authority.decision.obligation_scope import (
 class DecisiveProofKind(str, Enum):
     EQ_CLOSURE = "EQ_CLOSURE"
     SAFE_COUNTEREXAMPLE = "SAFE_COUNTEREXAMPLE"
+    # Issue #344 (E5 PR-B): a concrete counterexample the promotion judgment admitted
+    # to the main verdict (``not_eq_promotion``; off by default).  Its artifact is the
+    # evidence record of the one ``CONCRETE_EVIDENCE_RECORDED`` event of the sealed
+    # stream; it has no decisive event of its own (the R event keeps no decision_effect).
+    CONCRETE_COUNTEREXAMPLE = "CONCRETE_COUNTEREXAMPLE"
+
+
+#: The decisive kinds that establish NOT_EQ in the main verdict.
+NOT_EQ_PROOF_KINDS = frozenset({DecisiveProofKind.SAFE_COUNTEREXAMPLE, DecisiveProofKind.CONCRETE_COUNTEREXAMPLE})
 
 
 @dataclass(frozen=True)
@@ -159,6 +168,13 @@ class FinalizationAuthority:
     terminal_timeout_receipts: Tuple[TerminalTimeoutReceipt, ...] = ()
     error_receipts: Tuple[ErrorReceipt, ...] = ()
     malformed_authority: bool = False
+    #: Issue #344 (E5 PR-B): the reliance of the promoted concrete evidence (its
+    #: evidence record's closure); required exactly when a CONCRETE_COUNTEREXAMPLE
+    #: receipt is given
+    concrete_reliance: Any = None
+    #: Issue #344 (E5 PR-B): the classification of an EQ_CLOSURE / concrete NOT_EQ
+    #: pair (``contradiction.ContradictionClassification``), when both are given
+    contradiction: Any = None
 
     def __post_init__(self) -> None:
         if type(self.lifecycle_projection) is not VerifiedLifecycleProjection:
@@ -314,19 +330,64 @@ def finalize_decision_with_scope(authority: FinalizationAuthority) -> DecisionFi
     ):
         malformed = True
     has_eq = DecisiveProofKind.EQ_CLOSURE in decisive_kinds
-    has_not_eq = DecisiveProofKind.SAFE_COUNTEREXAMPLE in decisive_kinds
-    conflict = (has_eq and has_not_eq) or (
+    has_smt_not_eq = DecisiveProofKind.SAFE_COUNTEREXAMPLE in decisive_kinds
+    has_concrete = DecisiveProofKind.CONCRETE_COUNTEREXAMPLE in decisive_kinds
+    # Issue #344 (E5 PR-B): a concrete receipt carries its evidence's closure, and only
+    # it does; a classification is given exactly for an EQ_CLOSURE / concrete pair
+    from scripts.function_tracer_pcode.authority.decision.contradiction import (
+        ContradictionClass,
+        ContradictionClassification,
+    )
+    from scripts.function_tracer_pcode.core.fact_reliance import ReliesOn
+
+    if has_concrete != (type(authority.concrete_reliance) is ReliesOn):
+        malformed = True
+    classification = authority.contradiction
+    if classification is not None and (
+        type(classification) is not ContradictionClassification or not (has_eq and has_concrete)
+    ):
+        malformed = True
+        classification = None
+    contradiction_applied = has_eq and has_concrete and not has_smt_not_eq
+    if contradiction_applied and classification is None:
+        # an EQ_CLOSURE / concrete pair with no classification is not compatible: C
+        from scripts.function_tracer_pcode.authority.decision.contradiction import classify_contradiction_safely
+
+        classification = classify_contradiction_safely(lambda: ())
+    # the order of application (plan v2 §4.7, PR-B): (1) an SMT EQ / NOT_EQ pair is
+    # ERROR (the SMT contract, unchanged); (2) an EQ_CLOSURE / concrete NOT_EQ pair is
+    # the classification's: A ERROR, B1 the EQ stands (the concrete evidence does not
+    # apply), B2 / C UNKNOWN; (3) an SMT and a concrete NOT_EQ together are no conflict.
+    concrete_dropped = contradiction_applied and classification.klass is ContradictionClass.B1
+    contradiction_error = contradiction_applied and classification.klass is ContradictionClass.A
+    contradiction_unknown = contradiction_applied and classification.klass in (
+        ContradictionClass.B2, ContradictionClass.C,
+    )
+    has_not_eq = has_smt_not_eq or (has_concrete and not concrete_dropped)
+    conflict = (has_eq and has_smt_not_eq) or contradiction_error or (
         (has_eq or has_not_eq) and bool(authority.terminal_timeout_receipts)
     )
-    # The SMT receipts are the only decisive evidence of this lane; they rely on
-    # every fact, so every row whose decision_effect applies to a side blocks it.
+    # The SMT receipts rely on every fact, so every row whose decision_effect applies
+    # to a side blocks it; the concrete receipt relies on its evidence's closure, and
+    # whether a row blocks it is the lane's scope rule (a declaration not admitted for
+    # the main lane blocks it: ``DECLARATION_NOT_ADMITTED_FOR_LANE``).
     try:
         evidence = tuple(
-            scoped_evidence(receipt.proof_kind.value, receipt.receipt_digest)
+            scoped_evidence(
+                receipt.proof_kind.value,
+                receipt.receipt_digest,
+                relies_on=(
+                    authority.concrete_reliance
+                    if receipt.proof_kind is DecisiveProofKind.CONCRETE_COUNTEREXAMPLE
+                    else None
+                ),
+            )
             for receipt in authority.decisive_proof_receipts
             if receipt.proof_kind in (
                 DecisiveProofKind.EQ_CLOSURE, DecisiveProofKind.SAFE_COUNTEREXAMPLE,
+                DecisiveProofKind.CONCRETE_COUNTEREXAMPLE,
             )
+            and not (concrete_dropped and receipt.proof_kind is DecisiveProofKind.CONCRETE_COUNTEREXAMPLE)
         )
     except (TypeError, ValueError):
         # A receipt that cannot even name itself already failed validate(); the
@@ -352,6 +413,9 @@ def finalize_decision_with_scope(authority: FinalizationAuthority) -> DecisionFi
         scope = _scope(())
     if malformed or authority.error_receipts or conflict:
         outcome = Outcome.ERROR
+    elif contradiction_unknown:
+        # B2 / C: the two pieces of evidence are not shown to be about the same thing
+        outcome = Outcome.UNKNOWN
     elif has_eq:
         outcome = (
             Outcome.EQUIVALENT if scope.side_decisive(DecisionSide.EQUIVALENCE)
@@ -386,6 +450,10 @@ def finalize_decision_with_scope(authority: FinalizationAuthority) -> DecisionFi
         # Only a narrowed reliance can make the scope differ from the plain
         # decision_effect rule; the receipt then commits to the evaluation.
         authority_input["obligation_scope_digest"] = scope.record_digest
+    if contradiction_applied:
+        # Issue #344: the receipt commits to the classification it applied (absent
+        # otherwise, so a decision without an EQ / concrete pair is unchanged)
+        authority_input["contradiction_classification_digest"] = classification.digest
     input_digest = authority_digest(authority_input)
     receipt_digest = authority_digest(
         {
