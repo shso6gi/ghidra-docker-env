@@ -71,7 +71,7 @@ from scripts.function_tracer_pcode.reporting.pair_outcomes import (
     normalized_sha256,
 )
 
-REPORT_SCHEMA = "concrete-evaluation-report-v4"
+REPORT_SCHEMA = "concrete-evaluation-report-v5"
 RUN_MANIFEST_FILE = "run_manifest.txt"
 
 EXIT_OK = 0
@@ -177,6 +177,11 @@ class PairFacts:
     #: Issue #325: the conditional column's obligation-scope record (``None`` without one)
     scope_record: Optional[Mapping[str, Any]] = None
     ground_truth: Optional[str] = None
+    #: Issue #344: the NOT_EQ contract column and its builder's diagnostic state
+    not_eq_contract: Optional[Mapping[str, Any]] = None
+    not_eq_contract_state: Optional[Mapping[str, Any]] = None
+    not_eq_contract_seconds: Optional[float] = None
+    decision_receipt_digest: Optional[str] = None
 
     @property
     def function_pair(self) -> Tuple[str, str]:
@@ -323,6 +328,13 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     boundary = timings.get("boundary_seconds") if isinstance(timings, Mapping) else None
     if isinstance(boundary, Mapping):
         facts.lane_seconds = _number(boundary.get("conditional_lane"))
+        facts.not_eq_contract_seconds = _number(boundary.get("not_eq_contract"))
+    contract = payload.get("not_eq_contract")
+    facts.not_eq_contract = contract if isinstance(contract, Mapping) else None
+    contract_state = diagnostics.get("not_eq_contract")
+    facts.not_eq_contract_state = contract_state if isinstance(contract_state, Mapping) else None
+    decision = payload.get("decision_receipt")
+    facts.decision_receipt_digest = _text(decision.get("receipt_digest")) if isinstance(decision, Mapping) else None
     rows = []
     for row in payload.get("c_active_base") or ():
         if isinstance(row, Mapping):
@@ -802,8 +814,9 @@ def scope_reading(facts: PairFacts, registry: Any) -> ScopeReading:
     from scripts.function_tracer_pcode.authority.contracts import authority_digest
     from scripts.function_tracer_pcode.authority.decision.obligation_scope import (
         DecisionSide,
+        Lane,
         ScopeBasis,
-        judge_scope_basis,
+        judge_scope_basis_for_lane,
         scope_basis_blocks,
     )
     from scripts.function_tracer_pcode.core.fact_reliance import (
@@ -880,6 +893,7 @@ def scope_reading(facts: PairFacts, registry: Any) -> ScopeReading:
             for kind, side, slot in reliance["refs"]
         ]
         basis = RelianceBasis(reliance.get("basis"))
+        lane = Lane(record.get("lane"))
     except (TypeError, ValueError):
         return ScopeReading(**{**reading, "problems": tuple(sorted({*problems, "reliance_unreadable"}))}, rebuilt=False)
     if (
@@ -897,8 +911,8 @@ def scope_reading(facts: PairFacts, registry: Any) -> ScopeReading:
         rebuilt = False
     for cause_id, bases in bases_of.items():
         reason, effect = rows_by_cause[cause_id]
-        again = judge_scope_basis(
-            decision_effect=effect, reason_id=reason, side=DecisionSide.DISEQUIVALENCE,
+        again = judge_scope_basis_for_lane(
+            lane=lane, decision_effect=effect, reason_id=reason, side=DecisionSide.DISEQUIVALENCE,
             reliance_basis=basis, refs=refs, registry=registry,
         )
         if again.value != bases[index]:
@@ -1358,6 +1372,142 @@ def integrity(tree: Tree) -> Dict[str, Any]:
             "ok": not counts}
 
 
+def _concrete_inputs_agree(record: Mapping[str, Any], evidence: Optional[Mapping[str, Any]]) -> bool:
+    """A concrete record's inputs are the ones its E3 evidence column implies (Issue #344 AC 5)."""
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import concrete_inputs
+
+    if not isinstance(evidence, Mapping):
+        return False
+    inputs = record.get("inputs") or {}
+    try:
+        again = concrete_inputs(
+            proof_kind=inputs.get("proof_kind"), evidence_payload=evidence,
+            sparing_declarations=[tuple(item) for item in inputs.get("sparing_declarations") or ()],
+            eq_side_present=bool(inputs.get("eq_side_present")),
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+    return again == inputs and (record.get("binding") or {}).get("evidence_record_digest") == evidence.get("record_digest")
+
+
+def not_eq_contract(tree: Tree) -> Dict[str, Any]:
+    """Issue #344 (E5): every NOT_EQ's contract record, re-read strictly and summarized.
+
+    A tree whose results carry no contract at all (a tree before E5) is reported
+    as ``aware: false`` and checked for nothing.  In an aware tree every NOT_EQ
+    (main or conditional) must carry a valid column, and no other pair may.
+    """
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import validate_column
+
+    aware = any(f.not_eq_contract is not None or f.not_eq_contract_state is not None for f in tree.facts.values())
+    problems: Counter = Counter()
+    examples: List[str] = []
+    by_lane_family: Counter = Counter()
+    levels: Counter = Counter()
+    means: Counter = Counter()
+    states: Counter = Counter()
+    m2_rows: Counter = Counter()
+    m2_binding: Counter = Counter()
+    m2_kinds: Counter = Counter()
+    hazards: Counter = Counter()
+    observation_levels: Counter = Counter()
+    manifests: Counter = Counter()
+    builder: Counter = Counter()
+    sizes: List[float] = []
+    seconds: List[float] = []
+
+    def bad(name: str, key: PairKey) -> None:
+        problems[name] += 1
+        if len(examples) < 20:
+            examples.append(f"{name}: {'/'.join(key)}")
+
+    for key, f in tree.facts.items():
+        if not f.payload_read:
+            continue
+        if f.not_eq_contract_state is not None:
+            builder[str(f.not_eq_contract_state.get("state"))] += 1
+            if isinstance(f.not_eq_contract_state.get("bytes"), int):
+                sizes.append(float(f.not_eq_contract_state["bytes"]))
+        if f.not_eq_contract_seconds is not None and (f.not_eq_contract is not None or f.not_eq_contract_state):
+            seconds.append(f.not_eq_contract_seconds)
+        main_not_eq = f.payload_final_outcome == "NOT_EQ"
+        conditional_not_eq = f.payload_conditional == "NOT_EQ"
+        column = f.not_eq_contract
+        if not aware:
+            continue
+        if column is None:
+            if main_not_eq or conditional_not_eq:
+                bad("not_eq_without_contract", key)
+            continue
+        if not (main_not_eq or conditional_not_eq):
+            bad("contract_without_not_eq", key)
+            continue
+        try:
+            validate_column(column)
+        except (KeyError, TypeError, ValueError):
+            bad("contract_invalid", key)
+            continue
+        if column.get("result_occurrence_id") != f.result_occurrence_id:
+            bad("contract_occurrence", key)
+        manifests[(column.get("manifest") or {}).get("digest")] += 1
+        expected_lane = "UNCONDITIONAL" if main_not_eq else "CONDITIONAL"
+        for record in column.get("records") or ():
+            inputs = record["inputs"]
+            family = inputs["family"]
+            lane = record["lane"]
+            if lane != expected_lane:
+                bad("contract_lane", key)
+            if (record.get("binding") or {}).get("decision_receipt_digest") != f.decision_receipt_digest:
+                bad("contract_decision_receipt", key)
+            by_lane_family[f"{lane}/{family}"] += 1
+            levels[f"{family}/{record['validity']['level']}"] += 1
+            for name, state in sorted(record["validity"]["means"].items()):
+                means[f"{family}/{name}={state}"] += 1
+            for item in record["conditions"]:
+                states[f"{family}/{item['condition']}={item['state']}/{item['basis']}"] += 1
+            if family == "SMT_COUNTEREXAMPLE":
+                m2 = inputs.get("m2") or {}
+                m2_binding[f"{lane}/{m2.get('state')}/{m2.get('detail') or '-'}"] += 1
+                for row_name, row_state in sorted((m2.get("rows") or {}).items()):
+                    m2_rows[f"{row_name}={row_state}"] += 1
+                for side, kinds in sorted((m2.get("kinds") or {}).items()):
+                    for kind, state in sorted(kinds.items()):
+                        m2_kinds[f"{side}/{kind}={state}"] += 1
+                if record["validity"]["level"] != "V0":
+                    bad("smt_not_v0", key)
+            else:
+                if not _concrete_inputs_agree(record, f.concrete_evidence_column):
+                    bad("concrete_inputs_vs_evidence", key)
+                for name, state in sorted((record.get("hazards") or {}).items()):
+                    hazards[f"{name}={state}"] += 1
+                for side in inputs["observation"]["sides"]:
+                    for element, (state, basis) in sorted(side["elements"].items()):
+                        observation_levels[f"{side.get('value_class')}/{element}={state}/{basis}"] += 1
+    if aware and len(manifests) > 1:
+        problems["manifest_digests_differ"] += 1
+    return {
+        "aware": aware,
+        "ok": not problems,
+        "problems": dict(sorted(problems.items())),
+        "examples": examples,
+        "records_by_lane_family": dict(sorted(by_lane_family.items())),
+        "validity_levels": dict(sorted(levels.items())),
+        "means": dict(sorted(means.items())),
+        "condition_states": dict(sorted(states.items())),
+        "m2_binding": dict(sorted(m2_binding.items())),
+        "m2_rows": dict(sorted(m2_rows.items())),
+        "m2_kinds": dict(sorted(m2_kinds.items())),
+        "hazards": dict(sorted(hazards.items())),
+        "observation_elements": dict(sorted(observation_levels.items())),
+        "manifest_digests": dict(sorted((str(k), v) for k, v in manifests.items())),
+        "builder_states": dict(sorted(builder.items())),
+        "column_bytes": _distribution(sizes),
+        "builder_seconds": _distribution(seconds),
+        "note": ("a record, never a decision input: conditions are ESTABLISHED / UNESTABLISHED / "
+                 "UNCHECKED / NOT_APPLICABLE; counts here are not promotions (#344)"),
+    }
+
+
 def transitions(baseline: Tree, treatment: Tree) -> Dict[str, Any]:
     from scripts.function_tracer_pcode.reporting.outcome_transition import build_transition
 
@@ -1411,6 +1561,7 @@ def build_report_from_trees(baseline: Tree, treatment: Tree, allowed: Sequence[s
         "spared_against_baseline": spared_against_baseline(baseline, treatment),
         "funnel": funnel(treatment),
         "cost": cost(baseline, treatment),
+        "not_eq_contract": {"baseline": not_eq_contract(baseline), "treatment": not_eq_contract(treatment)},
     }
     return report
 
@@ -1420,6 +1571,9 @@ def report_exit_code(report: Mapping[str, Any]) -> int:
         return EXIT_NOT_COMPARABLE
     sides = ("baseline", "treatment")
     if not all(report["setting_records"][s]["ok"] and report["integrity"][s]["ok"] for s in sides):
+        return EXIT_INTEGRITY
+    contract = report.get("not_eq_contract") or {}
+    if not all((contract.get(s) or {}).get("ok", True) for s in sides):
         return EXIT_INTEGRITY
     reconstruction = report["blocked"]["reconstruction"]
     if (reconstruction.get("record_disagrees") or reconstruction.get("rebuild_disagrees")
@@ -1665,6 +1819,16 @@ def format_report(report: Mapping[str, Any]) -> str:
     c = report["cost"]
     lines.append(f"wall delta: {c['wall_seconds']['delta_treatment_minus_baseline']}")
     lines.append(f"replay seconds: {c['concrete_replay_seconds']}; timeouts {c['timeouts']}")
+    for side in ("baseline", "treatment"):
+        contract = (report.get("not_eq_contract") or {}).get(side) or {}
+        if not contract.get("aware"):
+            lines.append(f"NOT_EQ contract ({side}): none recorded (a tree before #344)")
+            continue
+        lines.append(f"NOT_EQ contract ({side}): ok={contract['ok']} problems {contract['problems']}; "
+                     f"records {contract['records_by_lane_family']}; builder {contract['builder_states']}")
+        lines.append(f"  V {contract['validity_levels']}; means {contract['means']}")
+        lines.append(f"  M2 binding {contract['m2_binding']}; hazards {contract['hazards']}")
+        lines.append(f"  bytes {contract['column_bytes']}; seconds {contract['builder_seconds']}")
     return "\n".join(lines) + "\n"
 
 

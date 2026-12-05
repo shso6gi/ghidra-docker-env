@@ -506,6 +506,18 @@ splits the spared pairs by the same `change`, so new and existing `NOT_EQ` are n
 A conditional `NOT_EQ` is never counted as a `NOT_EQ`. The formal OFF / ON
 procedure is in `eval/README.md`.
 
+Every `NOT_EQ` (main or conditional, SMT or concrete) carries a `not_eq_contract` column
+(Issue #344, `authority/decision/not_eq_contract.py`): the research premise manifest, and
+per NOT_EQ evidence the contract version, the input-validity level V0..V2 with the state of
+the means M1..M4 (an SMT counterexample's M2 is the UB constraints bound to its formula and
+never reaches V1), the observation elements, the reliance and the declarations that spared
+the evidence, the residual assumptions, the open-hazard table, and each contract condition as
+`ESTABLISHED` / `UNESTABLISHED` / `UNCHECKED` / `NOT_APPLICABLE` with its basis. It is a
+record written after the decision, never a decision input and never a promotion. The report
+(schema v5) re-reads every column with the strict reader, checks a concrete record against
+its evidence column, and summarizes the states (`not_eq_contract`; exit 5 when a tree that
+records contracts has a `NOT_EQ` without a valid one).
+
 ### Measurement subset
 
 `scripts/function_tracer_pcode/reporting/eqbench_subset.json` fixes a small
