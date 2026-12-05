@@ -852,6 +852,11 @@ class _ResultDiagnosticsView:
         concrete_producer = _base_value(base, "concrete_producer", None, falsy=True)
         if concrete_producer is not None:
             yield "concrete_producer", concrete_producer
+        # Issue #344 (E5): the NOT_EQ contract builder's state (attached / failed / over_bound).
+        # Only on a pair with a NOT_EQ.  判定には効かない観測。
+        not_eq_contract = _base_value(base, "not_eq_contract", None, falsy=True)
+        if not_eq_contract is not None:
+            yield "not_eq_contract", not_eq_contract
         yield "pairs", _or_default(live_values.attribute(result, "pairwise_stats"), caches_empty)
         yield "solver_invocations", self._timing("solver_invocations")
         yield "stage_path", _or_default(live_values.attribute(result, "stage_path", ()), ())

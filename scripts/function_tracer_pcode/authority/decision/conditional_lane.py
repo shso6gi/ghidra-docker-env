@@ -861,6 +861,9 @@ def run_production_conditional_lane(
             result, receipt, finalization.obligation_scope,
             concrete_evidence=concrete.evidence if concrete_decisive else None,
         )
+        # Issue #344 (E5): the external-callee artifact the column rests on, for the
+        # NOT_EQ contract record (read after the lane; never a decision input)
+        result._conditional_external_artifact = external
     except AnalysisLimitation as exc:
         # Issue #22 PR-22-D: lane は authority 確定の **後** に走る非 authoritative
         # な consumer。そこで上がった限界（式サイズ予算など）は lane 自身の台帳に

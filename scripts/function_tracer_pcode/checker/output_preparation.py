@@ -526,6 +526,8 @@ def _read_by_function(name: str, result: Any, options: OutputOptions) -> Any:
         return _conditional_obligation_scope(result, options)
     if name == "conditional_concrete_evidence":
         return _conditional_concrete_evidence(result, options)
+    if name == "not_eq_contract":
+        return _not_eq_contract(result, options)
     if name == "unknown_recovery_backlog":
         return _unknown_recovery_backlog(result, options)
     if name == "diagnostics":
@@ -666,6 +668,26 @@ def _conditional_concrete_evidence(r: Any, _o: OutputOptions) -> Any:
     return concrete_evidence_payload(record, receipt=receipt)
 
 
+def _not_eq_contract(r: Any, _o: OutputOptions) -> Any:
+    """Issue #344 (E5): the NOT_EQ contract column (one record per NOT_EQ evidence)."""
+
+    from scripts.function_tracer_pcode.authority.decision.decision import DecisionReceipt
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import (
+        NotEqContractColumn,
+        not_eq_contract_payload,
+    )
+
+    column = live_values.attribute(r, "not_eq_contract")
+    if column is None:
+        return ABSENT
+    if not package_instance(column, NotEqContractColumn):
+        raise TypeError("the NOT_EQ contract column requires an exact NotEqContractColumn")
+    receipt = live_values.attribute(r, "decision_receipt")
+    if not package_instance(receipt, DecisionReceipt):
+        raise ValueError("a NOT_EQ contract column without its DecisionReceipt")
+    return not_eq_contract_payload(column, receipt=receipt)
+
+
 def _unknown_recovery_backlog(r: Any, _o: OutputOptions) -> Any:
     from scripts.function_tracer_pcode.checker.unknown_reason import recovery_backlog_source
 
@@ -771,6 +793,8 @@ RESULT_FIELDS: Tuple[OutputField, ...] = (
     OutputField(
         "conditional_concrete_evidence", _B, _function("conditional_concrete_evidence"), _INV,
     ),
+    # Issue #344: the NOT_EQ proof contract record of every NOT_EQ (main or conditional)
+    OutputField("not_eq_contract", _B, _function("not_eq_contract"), _INV),
     OutputField("c_active_base", _B, _attribute("canonical_c_active_base"), _INV),
     OutputField("q_open_base", _B, _attribute("canonical_q_open_base"), _INV),
     OutputField("constrained_fragments", _A, _attribute("constrained_fragments"), _LIMIT),

@@ -162,6 +162,21 @@ def concrete_evidence_max_bytes() -> int:
     return concrete_evidence_column_max_bytes()
 
 
+def not_eq_contract_max_bytes() -> int:
+    """The NOT_EQ contract column's byte bound (Issue #344).
+
+    The column is measured under the widest encoding
+    (``authority.decision.not_eq_contract.encoded_size``) and is never attached
+    above ``NOT_EQ_CONTRACT_MAX_BYTES``, so that is a bound under every policy.
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import (
+        NOT_EQ_CONTRACT_MAX_BYTES,
+    )
+
+    return NOT_EQ_CONTRACT_MAX_BYTES
+
+
 def obligation_scope_max_bytes(policy: JsonEncodingPolicy) -> int:
     """obligation scope の記録 1 つの byte の上限（Issue #325。`ObligationScopeRecord.to_json`）。
 
@@ -350,6 +365,8 @@ def authority_field_bounds(policy: JsonEncodingPolicy = RESULT_JSON_POLICY) -> D
                    f"fixed members + ≤ {MAX_RELATION_ROWS} cause scopes (Issue #325)"),
         FieldBound("conditional_concrete_evidence", concrete_evidence_max_bytes(),
                    "one concrete evidence record, never issued above its bound (Issue #336)"),
+        FieldBound("not_eq_contract", not_eq_contract_max_bytes(),
+                   "one NOT_EQ contract column, never attached above its bound (Issue #344)"),
         FieldBound("c_active_base", _array_bytes(
             policy, MAX_RELATION_ROWS, row_max_bytes(C_ACTIVE_BASE_ROW, policy),
         ), f"≤ {MAX_RELATION_ROWS} relation rows",
