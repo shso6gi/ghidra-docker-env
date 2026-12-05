@@ -186,6 +186,9 @@ class _MonolithicRegionExecution:
     # region query が左右別に宣言した自由入力記号（base context の extra variable）。
     extra_vars1: Any = field(default=None, repr=False, compare=False)
     extra_vars2: Any = field(default=None, repr=False, compare=False)
+    # Issue #344 (E5): the UB constraints the region queries' base context emitted
+    # (``proof.ub.binding.UbConstraintSet``; the M2 record of a SAT region query).
+    ub_constraint_set: Any = field(default=None, repr=False, compare=False)
 
 
 

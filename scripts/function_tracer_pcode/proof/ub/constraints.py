@@ -13,6 +13,7 @@ C言語の未定義動作（UB）を除外するSMT制約を生成するモジ�
 - ポインタ演算のUB
 """
 
+from dataclasses import dataclass
 from typing import Callable, Set, List, Optional, TYPE_CHECKING, Tuple
 
 from scripts.function_tracer_pcode.core import (
@@ -26,6 +27,33 @@ from scripts.function_tracer_pcode.analysis.debug import summarize_expression
 # 型チェック用のインポート（循環参照を避けるため）
 if TYPE_CHECKING:
     from scripts.function_tracer_pcode.proof.formula.builder import ParameterInfo
+
+
+#: The constraint kinds this builder can emit, in emission order (Issue #344 E5:
+#: the M2 record names exactly these; a kind outside this tuple is never emitted).
+UB_CONSTRAINT_KINDS: Tuple[str, ...] = (
+    "negate_min",
+    "shift_count",
+    "signed_left_shift_overflow",
+)
+
+#: The version of the builder's rules.  Change it whenever a kind is added or the
+#: forms a kind recognizes change (the M2 record and the research premise manifest
+#: carry it).
+UB_CONSTRAINT_BUILDER_VERSION = "ub-constraint-builder-v1"
+
+
+@dataclass(frozen=True)
+class UbConstraintEntry:
+    """One emitted UB constraint: its kind, the comment line and the assertion line."""
+
+    kind: str
+    comment: str
+    assertion: str
+
+    def __post_init__(self) -> None:
+        if self.kind not in UB_CONSTRAINT_KINDS:
+            raise ValueError(f"unknown UB constraint kind: {self.kind}")
 
 
 class UbConstraintBuilder:
@@ -60,42 +88,55 @@ class UbConstraintBuilder:
         Returns:
             SMT-LIB形式の制約行のリスト
         """
-        if constraint_types is None:
-            constraint_types = {
-                "negate_min",
-                "shift_count",
-                "signed_left_shift_overflow",
-            }
-        
-        all_constraints = []
-        
-        # 1. -MIN_INT 制約
-        if "negate_min" in constraint_types:
-            negate_min_constraints = self._build_negate_min_constraints(
+        return [
+            line
+            for entry in self.build_constraint_entries(
                 analysis,
                 param_infos,
+                constraint_types=constraint_types,
                 symbol_replace_fn=symbol_replace_fn,
             )
-            if negate_min_constraints:
-                all_constraints.extend(negate_min_constraints)
+            for line in (entry.comment, entry.assertion)
+        ]
 
-        if "shift_count" in constraint_types:
-            shift_constraints = self._build_shift_count_constraints(
-                analysis,
-                symbol_replace_fn=symbol_replace_fn,
-            )
-            if shift_constraints:
-                all_constraints.extend(shift_constraints)
+    def build_constraint_entries(
+        self,
+        analysis: FunctionReturnAnalysis,
+        param_infos: List['ParameterInfo'],
+        constraint_types: Optional[Set[str]] = None,
+        symbol_replace_fn: Optional[Callable[[str], str]] = None,
+    ) -> List["UbConstraintEntry"]:
+        """UB除外制約を、種類つきの記録として生成する（Issue #344 E5 の M2 の記録）。
 
-        if "signed_left_shift_overflow" in constraint_types:
-            signed_shift_constraints = self._build_signed_left_shift_constraints(
-                analysis,
-                symbol_replace_fn=symbol_replace_fn,
-            )
-            if signed_shift_constraints:
-                all_constraints.extend(signed_shift_constraints)
-
-        return all_constraints
+        ``build_constraints`` はこの記録の行を並べたもの（出力は従来と同じ）。
+        種類の順序は ``UB_CONSTRAINT_KINDS`` の順。各 ``_build_*`` は
+        「comment 行・assert 行」の組を順に返す（組の構造はここで検査する）。
+        """
+        if constraint_types is None:
+            constraint_types = set(UB_CONSTRAINT_KINDS)
+        builders = {
+            "negate_min": lambda: self._build_negate_min_constraints(
+                analysis, param_infos, symbol_replace_fn=symbol_replace_fn,
+            ),
+            "shift_count": lambda: self._build_shift_count_constraints(
+                analysis, symbol_replace_fn=symbol_replace_fn,
+            ),
+            "signed_left_shift_overflow": lambda: self._build_signed_left_shift_constraints(
+                analysis, symbol_replace_fn=symbol_replace_fn,
+            ),
+        }
+        entries: List[UbConstraintEntry] = []
+        for kind in UB_CONSTRAINT_KINDS:
+            if kind not in constraint_types:
+                continue
+            lines = builders[kind]()
+            if len(lines) % 2:
+                raise ValueError(f"UB constraint builder {kind} emitted an unpaired line")
+            for comment, assertion in zip(lines[0::2], lines[1::2]):
+                if not comment.startswith(";") or not assertion.startswith("(assert "):
+                    raise ValueError(f"UB constraint builder {kind} emitted a malformed pair")
+                entries.append(UbConstraintEntry(kind, comment, assertion))
+        return entries
 
     def _build_shift_count_constraints(
         self,

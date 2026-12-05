@@ -1532,6 +1532,19 @@ def _impl_check(
                     else "sat" if result.is_equivalent is False
                     else "unknown"
                 )
+                if disposition == "sat":
+                    # Issue #344 (E5): the M2 record of this SAT query (which UB
+                    # constraints the builder put into it), bound by its formula
+                    # digest -- the digest a committed counterexample names.
+                    from scripts.function_tracer_pcode.authority.lifecycle.production_signals import (
+                        record_smt_ub_constraint_binding,
+                    )
+
+                    record_smt_ub_constraint_binding(
+                        base_ctx.get("ub_constraint_set"),
+                        formula_text=query_text,
+                        formula_digest=formula_digest,
+                    )
                 query_binding_evidence = projection_binding_evidence_from_query(
                     query_text
                 )

@@ -132,6 +132,11 @@ class ConditionalProofArtifact:
     diagnostics: Mapping[str, Any] = field(
         default_factory=dict, compare=False, repr=False
     )
+    #: Issue #344 (E5): the M2 record of the SAT formula of a decisive
+    #: counterexample (``proof.ub.binding.UbConstraintBinding``).  A record, not a
+    #: decision input: it is outside ``artifact_digest`` and binds itself to
+    #: ``formula_digest``.
+    ub_constraint_binding: Any = field(default=None, compare=False, repr=False)
 
     def __init__(
         self,
@@ -149,6 +154,7 @@ class ConditionalProofArtifact:
         non_decisive_reasons: Sequence[str],
         artifact_digest: str,
         diagnostics: Optional[Mapping[str, Any]] = None,
+        ub_constraint_binding: Any = None,
         _factory_token: object = None,
     ) -> None:
         if _factory_token is not _CONDITIONAL_PROOF_ARTIFACT_FACTORY_TOKEN:
@@ -176,6 +182,7 @@ class ConditionalProofArtifact:
         object.__setattr__(self, "non_decisive_reasons", tuple(non_decisive_reasons))
         object.__setattr__(self, "artifact_digest", artifact_digest)
         object.__setattr__(self, "diagnostics", dict(diagnostics or {}))
+        object.__setattr__(self, "ub_constraint_binding", ub_constraint_binding)
 
     @property
     def decisive(self) -> bool:
@@ -266,6 +273,7 @@ class ConditionalProofArtifact:
         unsupported_calls_all_modelled: bool = False,
         non_decisive_reasons: Sequence[str] = (),
         diagnostics: Optional[Mapping[str, Any]] = None,
+        ub_constraint_binding: Any = None,
     ) -> "ConditionalProofArtifact":
         """artifact を発行する唯一の入口。digest はここでだけ計算する。"""
 
@@ -295,10 +303,29 @@ class ConditionalProofArtifact:
             **fields,
             artifact_digest=_digest(artifact.artifact_payload()),
             diagnostics=diagnostics,
+            ub_constraint_binding=ub_constraint_binding,
             _factory_token=_CONDITIONAL_PROOF_ARTIFACT_FACTORY_TOKEN,
         )
         artifact.validate()
         return artifact
+
+
+def _conditional_ub_constraint_binding(built: Any, formula_digest: str) -> Any:
+    """Issue #344: the M2 record of the conditional SAT formula (a record only)."""
+
+    from scripts.function_tracer_pcode.proof.ub.binding import (
+        bind_ub_constraint_set,
+        unbound_binding,
+    )
+
+    try:
+        return bind_ub_constraint_set(
+            getattr(built, "ub_constraint_set", None),
+            formula_text=getattr(built, "formula", ""),
+            formula_digest=formula_digest,
+        )
+    except (TypeError, ValueError) as exc:
+        return unbound_binding(formula_digest, f"binding_failed:{type(exc).__name__}")
 
 
 def _non_decisive(
@@ -676,6 +703,7 @@ def run_conditional_proof(
             assumption_set=assumption_set,
             non_decisive_reasons=(),
             diagnostics=diagnostics,
+            ub_constraint_binding=_conditional_ub_constraint_binding(built, formula_digest),
             **common,
         )
 

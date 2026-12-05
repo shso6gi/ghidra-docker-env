@@ -72,6 +72,9 @@ class FormulaBuilderResult:
     #: 式の parameter premise を決めた最終 ``InputCorrespondenceSet``（Issue #167）。
     #: decisive gate が dispatch frame の relation と同一かを照合する。
     input_correspondence: Any = None
+    #: 式に入れた UB 除外制約の種類つきの記録（Issue #344 E5 の M2 の記録。
+    #: ``proof.ub.binding.UbConstraintSet``。``None`` は記録が無い = M2 は結び付かない）。
+    ub_constraint_set: Any = None
 
 
 @dataclass
@@ -92,3 +95,5 @@ class FormulaBuildContext:
     runtime_unknown_declarations: List[Tuple[str, int]]
     constrained_fragments: List[str]
     param_fragment_constrained: List[str]
+    #: Issue #344: 式に入れた UB 除外制約の種類つきの記録（``UbConstraintSet``）
+    ub_constraint_set: Any = None

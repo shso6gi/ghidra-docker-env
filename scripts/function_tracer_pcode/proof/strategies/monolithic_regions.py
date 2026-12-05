@@ -527,6 +527,7 @@ class RegionExecutionMixin:
             sat_replay_formula=sat_replay_formula,
             sat_replay_census=sat_replay_census,
             input_correspondence=base_ctx.get("input_correspondence"),
+            ub_constraint_set=base_ctx.get("ub_constraint_set"),
             extra_vars1=base_ctx.get("extra_vars1"),
             extra_vars2=base_ctx.get("extra_vars2"),
         )

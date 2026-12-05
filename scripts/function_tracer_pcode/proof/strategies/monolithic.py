@@ -547,8 +547,31 @@ class MonolithicStrategy(RegionExecutionMixin, ReturnWidthObservationMixin, Coun
                     if parallel_result.is_equivalent is False
                     else None
                 )
+                if parallel_result.is_equivalent is False:
+                    # Issue #344 (E5): the M2 record of the SAT legacy query
+                    from scripts.function_tracer_pcode.authority.lifecycle.production_signals import (
+                        record_smt_ub_constraint_binding,
+                    )
+
+                    record_smt_ub_constraint_binding(
+                        getattr(result, "ub_constraint_set", None),
+                        formula_text=smt_formula,
+                        formula_digest=hashlib.sha256(smt_formula.encode("utf-8")).hexdigest(),
+                    )
             else:
                 smt_formula = region_execution.last_formula
+                # Issue #344 (E5): the M2 record of every SAT region query
+                from scripts.function_tracer_pcode.authority.lifecycle.production_signals import (
+                    record_smt_ub_constraint_binding,
+                )
+
+                for record in region_execution.query_records:
+                    if getattr(record, "disposition", None) == "sat" and getattr(record, "formula_text", ""):
+                        record_smt_ub_constraint_binding(
+                            region_execution.ub_constraint_set,
+                            formula_text=record.formula_text,
+                            formula_digest=record.formula_digest,
+                        )
                 return_var1 = "return_1"
                 return_var2 = "return_2"
                 constrained_fragments = []

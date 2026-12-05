@@ -581,6 +581,66 @@ def committed_safe_counterexample(
     return committed
 
 
+#: session の ``domain_signal_state`` で、SAT になった SMT query ごとの M2 の記録
+#: （Issue #344 E5: ``proof.ub.binding.UbConstraintBinding``）を ``formula_digest`` で持つ key。
+#: 書くのは ``record_smt_ub_constraint_binding``、読むのは ``smt_ub_constraint_binding`` だけ。
+#: 判定には使わない記録（NOT_EQ の契約記録の材料）。
+SMT_UB_CONSTRAINT_BINDINGS_KEY = "smt_ub_constraint_bindings"
+
+#: 1 つの pair occurrence で持つ M2 の記録の上限（超えた query の記録は持たない =
+#: その query の反例を commit しても M2 は結び付かない: fail closed）。
+MAX_SMT_UB_CONSTRAINT_BINDINGS = 4096
+
+
+def record_smt_ub_constraint_binding(
+    constraint_set: Any,
+    *,
+    formula_text: str,
+    formula_digest: str,
+    session: Any = None,
+) -> None:
+    """SAT になった query の M2 の記録を残す（Issue #344）。判定・stream には触れない。
+
+    active な production session が無ければ何もしない（記録が無い = 結び付かない）。
+    同じ ``formula_digest`` の記録は最初のものを残す（同じ text の query）。
+    記録の構築の失敗は、その query を「結び付かない」として残す（proof の経路に例外を返さない）。
+    """
+    from scripts.function_tracer_pcode.proof.ub.binding import (
+        bind_ub_constraint_set,
+        unbound_binding,
+    )
+
+    if session is None:
+        session = active_production_pilot_session()
+        if session is None:
+            return
+    if type(formula_digest) is not str or not formula_digest:
+        return
+    ledger = session.domain_signal_state.setdefault(SMT_UB_CONSTRAINT_BINDINGS_KEY, {})
+    if formula_digest in ledger:
+        return
+    if len(ledger) >= MAX_SMT_UB_CONSTRAINT_BINDINGS:
+        return
+    try:
+        binding = bind_ub_constraint_set(
+            constraint_set, formula_text=formula_text, formula_digest=formula_digest,
+        )
+    except (TypeError, ValueError) as exc:
+        binding = unbound_binding(formula_digest, f"binding_failed:{type(exc).__name__}")
+    ledger[formula_digest] = binding
+
+
+def smt_ub_constraint_binding(formula_digest: Any, session: Any = None) -> Any:
+    """``formula_digest`` の query の M2 の記録（無ければ ``None``）。"""
+
+    if session is None:
+        session = active_production_pilot_session()
+        if session is None:
+            return None
+    ledger = session.domain_signal_state.get(SMT_UB_CONSTRAINT_BINDINGS_KEY) or {}
+    return ledger.get(formula_digest) if type(formula_digest) is str else None
+
+
 #: 新しい意味解析を始めない理由のうち、commit によるもの（#130 S3 / A-5）。
 COUNTEREXAMPLE_COMMITTED_STOP = "counterexample_committed"
 

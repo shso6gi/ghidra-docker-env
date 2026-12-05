@@ -70,7 +70,8 @@ from scripts.function_tracer_pcode.analysis.memory_resolver import (
     collect_memory_bit_widths_from_analysis,
 )
 
-from scripts.function_tracer_pcode.proof.ub.constraints import UbConstraintBuilder
+from scripts.function_tracer_pcode.proof.ub.constraints import UB_CONSTRAINT_KINDS, UbConstraintBuilder
+from scripts.function_tracer_pcode.proof.ub.binding import UbConstraintSet
 
 
 # Re-exports kept for callers that import these names from this module.
@@ -526,6 +527,7 @@ class FormulaBuilder:
                 constrained_fragments=context.constrained_fragments,
                 param_fragment_constrained=context.param_fragment_constrained,
                 input_correspondence=correspondence,
+                ub_constraint_set=context.ub_constraint_set,
             )
 
     def _prepare_formula_context(
@@ -569,6 +571,7 @@ class FormulaBuilder:
             runtime_unknown_declarations,
             constrained_fragments,
             param_fragment_constrained,
+            ub_constraint_set,
         ) = self._build_base_header_lines(
             analysis1,
             analysis2,
@@ -601,6 +604,7 @@ class FormulaBuilder:
             runtime_unknown_declarations=runtime_unknown_declarations,
             constrained_fragments=constrained_fragments,
             param_fragment_constrained=param_fragment_constrained,
+            ub_constraint_set=ub_constraint_set,
         )
 
     def _normalize_analyses(
@@ -685,8 +689,12 @@ class FormulaBuilder:
         input_correspondence: InputCorrespondenceSet,
         func1_suffix: str,
         func2_suffix: str
-    ) -> Tuple[List[str], List[Tuple[str, int]], List[str], List[str]]:
-        """共通の宣言・制約セクションを組み立てる"""
+    ) -> Tuple[List[str], List[Tuple[str, int]], List[str], List[str], Any]:
+        """共通の宣言・制約セクションを組み立てる
+
+        最後の要素は、入れた UB 除外制約の種類つきの記録（Issue #344、
+        ``UbConstraintSet``。``exclude_ub`` が偽なら何も要求していない記録）。
+        """
         lines: List[str] = []
 
         render_declaration_analysis1 = normalize_analysis_semantic_width(
@@ -790,8 +798,9 @@ class FormulaBuilder:
         constrained_fragments: List[str] = []
         param_fragment_constrained: List[str] = []
 
+        ub_constraint_set = UbConstraintSet.not_requested()
         if self.exclude_ub:
-            ub_lines = self._build_ub_constraints_section(
+            ub_lines, ub_constraint_set = self._build_ub_constraints_section(
                 analysis1,
                 analysis2,
                 params1,
@@ -814,7 +823,10 @@ class FormulaBuilder:
         # Issue #161: 反例として受け入れる witness の優先（assert しない）
         lines.extend(witness_preference_lines(params1, params2))
 
-        return lines, runtime_unknown_decls, constrained_fragments, param_fragment_constrained
+        return (
+            lines, runtime_unknown_decls, constrained_fragments, param_fragment_constrained,
+            ub_constraint_set,
+        )
 
     def _build_fp_non_nan_assumptions_section(
         self,
@@ -945,43 +957,47 @@ class FormulaBuilder:
         params2: List[ParameterInfo],
         extra_vars1: List[ExtraVariableInfo],
         extra_vars2: List[ExtraVariableInfo],
-    ) -> List[str]:
-        """UB除外制約セクションを構築"""
+    ) -> Tuple[List[str], UbConstraintSet]:
+        """UB制約セクションを構築し、入れた制約の種類つきの記録も返す（Issue #344）。"""
         lines = []
 
         symbol_replace_fn1 = build_symbol_replacer(params1, extra_vars1, side=1)
         symbol_replace_fn2 = build_symbol_replacer(params2, extra_vars2, side=2)
-        
-        ub1_constraints = self.ub_constraint_builder.build_constraints(
+
+        ub1_entries = self.ub_constraint_builder.build_constraint_entries(
             analysis1,
             params1,
             symbol_replace_fn=symbol_replace_fn1,
         )
-        
-        ub2_constraints = self.ub_constraint_builder.build_constraints(
+        ub2_entries = self.ub_constraint_builder.build_constraint_entries(
             analysis2,
             params2,
             symbol_replace_fn=symbol_replace_fn2,
         )
-        
+        constraint_set = UbConstraintSet.build(
+            requested=UB_CONSTRAINT_KINDS, left=ub1_entries, right=ub2_entries,
+        )
+        ub1_constraints = [line for entry in ub1_entries for line in (entry.comment, entry.assertion)]
+        ub2_constraints = [line for entry in ub2_entries for line in (entry.comment, entry.assertion)]
+
         if ub1_constraints or ub2_constraints:
             lines.append("; " + "-" * 40)
             lines.append("; UB Exclusion Constraints (C semantics)")
             lines.append("; Exclude undefined behavior inputs")
             lines.append("; " + "-" * 40)
-            
+
             if ub1_constraints:
                 lines.append(f"; Function 1: {analysis1.function_name}")
                 lines.extend(ub1_constraints)
-            
+
             if ub2_constraints:
                 lines.append(f"; Function 2: {analysis2.function_name}")
                 lines.extend(ub2_constraints)
-            
+
             lines.append("")
-        
-        return lines
-    
+
+        return lines, constraint_set
+
     def _build_extra_variable_infos(
         self,
         analyses: Dict[str, ExtraVariableAnalysis],
@@ -2112,6 +2128,8 @@ class FormulaBuilder:
 
         return {
             'header_lines': context.header_lines,
+            # Issue #344: header_lines に入れた UB 除外制約の種類つきの記録（M2 の記録の元）
+            'ub_constraint_set': context.ub_constraint_set,
             # Issue #282: query が読む側ごとの memory の配列（閉じた式の即時合格を止める判定に使う）
             'side_memory_arrays': tuple(
                 self._collect_side_memory_arrays((analysis1, analysis2), (1, 2))
