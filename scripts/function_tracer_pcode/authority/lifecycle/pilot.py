@@ -211,6 +211,10 @@ class DualWritePilotResult:
     decisive_proof_receipts: Tuple[DecisiveProofReceipt, ...] = ()
     terminal_timeout_receipts: Tuple[TerminalTimeoutReceipt, ...] = ()
     error_receipts: Tuple[ErrorReceipt, ...] = ()
+    #: Issue #344 (E5 PR-B): the concrete promotion authority the decision was made
+    #: with (``None`` with the setting off or nothing to judge; the pilot digest then
+    #: is the one it always was)
+    concrete_promotion_authority: Any = None
 
     @property
     def decision_delta(self) -> bool:
@@ -304,6 +308,10 @@ class DualWritePilotResult:
             "lifecycle_inference_count": self.lifecycle_inference_count,
             "execution_authority_evidence_digests": (
                 self.execution_authority_evidence_digests
+            ),
+            **(
+                {"concrete_promotion_authority_digest": self.concrete_promotion_authority.digest}
+                if self.concrete_promotion_authority is not None else {}
             ),
         })
         if expected != self.pilot_receipt_digest:
@@ -1935,6 +1943,7 @@ class ProductionDualWritePilotConnector:
         *,
         case_id: str,
         pre_seal: Optional[Callable[[PreSealContext], None]] = None,
+        concrete_promotion: Optional[Callable[[Any, Any], Any]] = None,
     ) -> ProductionDualWriteEvidence:
         """Complete, seal and decide the session.
 
@@ -2283,11 +2292,21 @@ class ProductionDualWritePilotConnector:
                 stream,
                 final_reduction,
             )
+        promotion_authority = None
+        if concrete_promotion is not None:
+            # Issue #344 (E5 PR-B): the promotion authority of R's record, derived from the
+            # sealed stream before the decision (``None`` when there is nothing to judge)
+            promotion_reduction = (
+                final_reduction if final_reduction is not None else session.reducer.replay(stream)
+            )
+            final_reduction = promotion_reduction
+            promotion_authority = concrete_promotion(stream, promotion_reduction.projection)
         pilot_result = run_dual_write_pilot(
             legacy_outcome=before_outcome,
             reducer=session.reducer,
             stream=stream,
             reduction=final_reduction,
+            concrete_promotion=promotion_authority,
             terminalizations=tuple(session.terminalizations),
             execution_authority_evidence_digests=tuple(
                 bundle.evidence_digest
@@ -2340,8 +2359,14 @@ def run_dual_write_pilot(
     cli_batch_projection: Any = (),
     execution_authority_evidence_digests: Sequence[str] = (),
     reduction: Optional[ShadowReductionResult] = None,
+    concrete_promotion: Any = None,
 ) -> DualWritePilotResult:
     """Replay only explicit signals and retain the supplied v1 decision verbatim.
+
+    ``concrete_promotion`` (Issue #344, E5 PR-B) is the promotion authority of the
+    stream's R record (``authority.decision.not_eq_promotion``; ``None`` with the
+    setting off).  It is derived again from this stream here; a ``PROMOTED``
+    judgment adds the ``CONCRETE_COUNTEREXAMPLE`` receipt to the decision.
 
     ``reduction`` (Issue #336, E3 stage 2) is ``reducer.replay(stream)`` when the
     caller already replayed this sealed stream (``finish`` rebinding the solver
@@ -2440,6 +2465,15 @@ def run_dual_write_pilot(
             execution_event_digest=event_digest,
         ))
 
+    concrete_receipt = concrete_reliance = None
+    if concrete_promotion is not None:
+        from scripts.function_tracer_pcode.authority.decision.not_eq_promotion import (
+            verify_promotion_authority,
+        )
+
+        concrete_receipt, concrete_reliance = verify_promotion_authority(
+            concrete_promotion, stream=stream, projection=reduction.projection,
+        )
     candidate = build_candidate_projection(
         reduction,
         decisive_proof_receipts=tuple(decisive_receipts),
@@ -2447,7 +2481,11 @@ def run_dual_write_pilot(
         error_receipts=tuple(error_receipts),
         retry_fallback_projection=retry_fallback_projection,
         cli_batch_projection=cli_batch_projection,
+        concrete_receipt=concrete_receipt,
+        concrete_reliance=concrete_reliance,
     )
+    if concrete_receipt is not None:
+        decisive_receipts.append(concrete_receipt)
     lifecycle_inference_count = (
         len(reduction.snapshot.occurrence_authorities) - explicit_cause_observations
     )
@@ -2470,6 +2508,10 @@ def run_dual_write_pilot(
         "execution_authority_evidence_digests": tuple(
             execution_authority_evidence_digests
         ),
+        **(
+            {"concrete_promotion_authority_digest": concrete_promotion.digest}
+            if concrete_promotion is not None else {}
+        ),
     }
     result = DualWritePilotResult(
         legacy,
@@ -2487,6 +2529,7 @@ def run_dual_write_pilot(
         tuple(decisive_receipts),
         tuple(timeout_receipts),
         tuple(error_receipts),
+        concrete_promotion,
     )
     result.validate()
     return result

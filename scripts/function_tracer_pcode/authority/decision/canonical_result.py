@@ -347,6 +347,10 @@ def build_canonical_result_finalization_bundle(
         "canonical_semantic_result_projection": semantic,
         "bundle_seal_key_id": seal_key_id,
     }
+    if pilot.concrete_promotion_authority is not None:
+        # Issue #344 (E5 PR-B): the promotion authority the decision was made with (only
+        # with the setting on; the replay derives it again from the sealed stream)
+        body[PROMOTION_AUTHORITY_FIELD] = dict(pilot.concrete_promotion_authority.to_json())
     _check_sealed_form(plan, body, signed=seal_key_file is not None)
     plan.charge("bundle_digest")
     bundle_digest = authority_digest(body)
@@ -663,10 +667,15 @@ _BUNDLE_FIELDS = frozenset({
 })
 
 
+#: Issue #344 (E5 PR-B): the one optional bundle field -- the concrete promotion
+#: authority, present only when the decision was made with the setting on.
+PROMOTION_AUTHORITY_FIELD = "concrete_promotion_authority"
+
+
 def _require_bundle_fields(bundle: Any) -> None:
     """O(1) の形の確認（数える前に: 形の違う bundle は main と同じ ``ValueError``）。"""
 
-    if type(bundle) is not dict or set(bundle) != _BUNDLE_FIELDS:
+    if type(bundle) is not dict or set(bundle) - {PROMOTION_AUTHORITY_FIELD} != _BUNDLE_FIELDS:
         raise ValueError("canonical result bundle fields differ")
     if not isinstance(bundle["sealed_event_stream"], Mapping):
         raise ValueError("canonical result bundle fields differ")
@@ -804,12 +813,20 @@ def _validate_bundle_with_plan(
         )
         for item in bundle["terminalizations"]
     )
+    promotion = None
+    if PROMOTION_AUTHORITY_FIELD in bundle:
+        from scripts.function_tracer_pcode.authority.decision.not_eq_promotion import (
+            promotion_authority_from_json,
+        )
+
+        promotion = promotion_authority_from_json(bundle[PROMOTION_AUTHORITY_FIELD])
     plan.charge("verify_dual_write_replay")
     replayed = run_dual_write_pilot(
         legacy_outcome=Outcome.UNKNOWN,
         reducer=reducer,
         stream=stream,
         terminalizations=terminalizations,
+        concrete_promotion=promotion,
     )
     selection_payload = bundle[
         "terminal_timeout_candidate_selection_receipt"

@@ -214,6 +214,28 @@ PROMOTION_REQUIRED_CONDITIONS: Mapping[str, FrozenSet[NotEqContractCondition]] =
     ),
 }
 
+#: Which required conditions cover each residual assumption kind of a concrete
+#: record (plan v2 §4.4, v2 §3.3).  This keeps two things apart:
+#: ``CONCRETE_PCODE_SEMANTICS`` is moved to the **common premises** (the research
+#: premise manifest: covered by the manifest's consistency and its binding into
+#: the identity), while the others are **individual guarantees** that must be
+#: shown for the pair (input surface / reliance, observation, source validity).
+#: A residual assumption not listed here is covered by nothing, and a record that
+#: carries one is never promoted.  Every covering condition is required.
+RESIDUAL_ASSUMPTION_COVERAGE: Mapping[str, FrozenSet[NotEqContractCondition]] = {
+    "CONCRETE_PCODE_SEMANTICS": frozenset({
+        NotEqContractCondition.PREMISE_MANIFEST_CONSISTENT,
+        NotEqContractCondition.PREMISE_MANIFEST_IN_IDENTITY,
+    }),
+    "CONCRETE_CALLING_CONVENTION": frozenset({
+        NotEqContractCondition.INPUT_SURFACE_VERIFIED,
+        NotEqContractCondition.RELIANCE_CLOSED,
+        NotEqContractCondition.RELIANCE_FOUR_LAYERS,
+    }),
+    "CONCRETE_RETURN_OBSERVATION": frozenset({NotEqContractCondition.OBSERVATION_VERIFIED_RANGE}),
+    "INPUT_SOURCE_VALIDITY": frozenset({NotEqContractCondition.INPUT_SOURCE_VALID}),
+}
+
 #: The value classes a contract version covers (v1: INT; FP waits on #317).
 ADMITTED_VALUE_CLASSES: FrozenSet[str] = frozenset({"INT"})
 
@@ -565,6 +587,7 @@ def build_record(
     inputs: Mapping[str, Any],
     binding: Mapping[str, Any],
     manifest: Mapping[str, Any],
+    promotion: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """One NOT_EQ's contract record (plain data, with its digest).
 
@@ -579,7 +602,7 @@ def build_record(
         "inputs": dict(inputs),
         "validity": validity_of(inputs),
         "conditions": assess_conditions(inputs, manifest=manifest),
-        "promotion": {"setting": "off", "judgment": "NOT_EVALUATED"},
+        "promotion": dict(promotion) if promotion is not None else dict(_PROMOTION_OFF),
     }
     if ContractFamily(inputs["family"]) is ContractFamily.CONCRETE_COUNTEREXAMPLE:
         body["hazards"] = assess_hazards(inputs["hazard_facts"])
@@ -660,8 +683,11 @@ def _validate_binding(record: Mapping[str, Any], family: "ContractFamily") -> No
     if (lane is ContractLane.CONDITIONAL) != (type(binding["conditional_receipt_digest"]) is str):
         raise ValueError("NOT_EQ contract binding: a conditional receipt exactly on the conditional lane")
     if family is ContractFamily.CONCRETE_COUNTEREXAMPLE:
-        if lane is not ContractLane.CONDITIONAL:
-            raise ValueError("a concrete NOT_EQ contract record is conditional (promotion is PR-B)")
+        promoted = (record.get("promotion") or {}).get("judgment") == "PROMOTED"
+        # a promoted record may still be blocked in the main lane (an adoption candidate
+        # the scope did not admit): it is then the conditional lane's record
+        if lane is ContractLane.UNCONDITIONAL and not promoted:
+            raise ValueError("a concrete NOT_EQ contract record is on the main lane only when promoted")
         if not binding["evidence_record_digest"] or binding["evidence_record_digest"] != inputs["evidence_record_digest"]:
             raise ValueError("NOT_EQ contract binding: evidence record digest")
         if any(binding[key] is not None for key in ("proof_artifact_digest", "formula_digest", "model_digest")):
@@ -683,6 +709,45 @@ def _validate_binding(record: Mapping[str, Any], family: "ContractFamily") -> No
             raise ValueError("NOT_EQ contract binding: a bound M2 without its counterexample")
         if m2["formula_digest"] != binding["formula_digest"]:
             raise ValueError("NOT_EQ contract binding: the M2 record is of another formula")
+
+
+_PROMOTION_OFF = {"setting": "off", "judgment": "NOT_EVALUATED"}
+_PROMOTION_ON_KEYS = frozenset({"setting", "judgment", "refusal", "missing", "authority_digest"})
+
+
+def _validate_promotion(record: Mapping[str, Any], family: "ContractFamily") -> None:
+    """The record's ``promotion`` member (Issue #344 PR-B): off is NOT_EVALUATED; on
+    names the judgment of the promotion authority, and a PROMOTED record's own
+    conditions establish every required one (re-judged here, not taken as given)."""
+
+    promotion = record["promotion"]
+    if promotion == _PROMOTION_OFF:
+        return
+    if not isinstance(promotion, Mapping):
+        raise ValueError("NOT_EQ contract promotion")
+    if promotion.get("setting") == "on" and promotion.get("judgment") == "NOT_EVALUATED" and set(promotion) == {
+        "setting", "judgment",
+    }:
+        # on, but nothing was judged (no decisive R record in the stream)
+        return
+    if set(promotion) != _PROMOTION_ON_KEYS or promotion["setting"] != "on":
+        raise ValueError("NOT_EQ contract promotion keys")
+    judgment = promotion["judgment"]
+    if judgment not in ("PROMOTED", "REFUSED"):
+        raise ValueError("NOT_EQ contract promotion judgment")
+    if type(promotion["authority_digest"]) is not str or not promotion["authority_digest"]:
+        raise ValueError("NOT_EQ contract promotion names its authority")
+    if family is not ContractFamily.CONCRETE_COUNTEREXAMPLE:
+        raise ValueError("only a concrete NOT_EQ contract record carries a promotion judgment")
+    if (judgment == "REFUSED") != (promotion["refusal"] is not None):
+        raise ValueError("NOT_EQ contract promotion refusal")
+    if judgment == "PROMOTED":
+        required = PROMOTION_REQUIRED_CONDITIONS.get(record["version"]) or frozenset()
+        states = {item["condition"]: item["state"] for item in record["conditions"]}
+        if not required or promotion["missing"] or any(
+            states.get(condition.value) != ConditionState.ESTABLISHED.value for condition in required
+        ):
+            raise ValueError("a PROMOTED NOT_EQ contract record establishes every required condition")
 
 
 _RECORD_KEYS = frozenset({
@@ -746,8 +811,7 @@ def validate_column(payload: Any) -> None:
             NotEqContractCondition(item["condition"])
             ConditionState(item["state"])
             ConditionBasis(item["basis"])
-        if record["promotion"] != {"setting": "off", "judgment": "NOT_EVALUATED"}:
-            raise ValueError("NOT_EQ contract promotion (PR-A records no judgment)")
+        _validate_promotion(record, family)
         _validate_binding(record, family)
         if record["binding"].get("result_occurrence_id") != payload["result_occurrence_id"]:
             raise ValueError("NOT_EQ contract record does not join its pair occurrence")
@@ -755,6 +819,7 @@ def validate_column(payload: Any) -> None:
 
 __all__ = [
     "ADMITTED_VALUE_CLASSES",
+    "RESIDUAL_ASSUMPTION_COVERAGE",
     "BINDING_KEYS",
     "ConditionBasis",
     "ConditionState",

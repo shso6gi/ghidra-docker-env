@@ -78,25 +78,122 @@ def _check_registry(scope: Any, registry: Any) -> None:
         raise ValueError("the obligation scope was judged under another guard registry")
 
 
+def _promotion(result: Any) -> Tuple[str, Any]:
+    """The promotion setting and authority the decision was made with (Issue #344 PR-B)."""
+
+    setting, authority = getattr(result, "_concrete_promotion", ("off", None)) or ("off", None)
+    return (setting if setting in ("off", "on") else "off"), authority
+
+
+def _promotion_field(result: Any, *, concrete: bool) -> Dict[str, Any]:
+    from scripts.function_tracer_pcode.authority.decision.not_eq_promotion import contract_promotion_field
+
+    setting, authority = _promotion(result)
+    return contract_promotion_field(authority if concrete else None, setting=setting)
+
+
+class _ReceiptArtifacts:
+    """The (receipt digest, proof artifact digest) pairs of a decision, compared exactly."""
+
+    def __init__(self, pairs: Tuple[Tuple[str, str], ...]) -> None:
+        self.pairs = pairs
+
+    def __contains__(self, receipt_digest: Any) -> bool:
+        return any(receipt == receipt_digest for receipt, _artifact in self.pairs)
+
+    def get(self, receipt_digest: Any) -> Optional[str]:
+        for receipt, artifact in self.pairs:
+            if receipt == receipt_digest:
+                return artifact
+        return None
+
+    def __getitem__(self, receipt_digest: Any) -> str:
+        artifact = self.get(receipt_digest)
+        if artifact is None:
+            raise KeyError("no decisive receipt of that digest")
+        return artifact
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, Mapping):
+            return sorted(self.pairs) == sorted(other.items())
+        return isinstance(other, _ReceiptArtifacts) and sorted(self.pairs) == sorted(other.pairs)
+
+
+def _receipt_artifacts(result: Any, candidate: Any) -> _ReceiptArtifacts:
+    """The (receipt digest, proof artifact digest) pairs of the decision's decisive receipts.
+
+    Read from the receipts themselves (the pilot's), never by pairing the candidate's
+    two digest lists, which are each sorted on their own (Issue #344 PR-B: a decision
+    may hold an SMT and a concrete receipt).  Without the receipts, only a single
+    receipt can be paired.
+    """
+
+    evidence = getattr(result, "_v2_dual_write_evidence", None)
+    receipts = getattr(getattr(evidence, "pilot_result", None), "decisive_proof_receipts", None)
+    receipt_digests = tuple(getattr(candidate, "decisive_proof_receipt_digests", ()) or ())
+    artifact_digests = tuple(getattr(candidate, "decisive_proof_artifact_digests", ()) or ())
+    if len(receipt_digests) != len(artifact_digests):
+        raise ValueError("candidate decisive receipts and artifacts do not pair up")
+    if receipts is not None:
+        pairs = tuple((receipt.receipt_digest, receipt.proof_artifact_digest) for receipt in receipts)
+        if sorted(r for r, _a in pairs) != sorted(receipt_digests) or sorted(a for _r, a in pairs) != sorted(artifact_digests):
+            raise ValueError("the pilot's decisive receipts are not the candidate's")
+        return _ReceiptArtifacts(pairs)
+    if len(receipt_digests) > 1:
+        raise ValueError("decisive receipts cannot be paired with their artifacts")
+    return _ReceiptArtifacts(tuple(zip(receipt_digests, artifact_digests)))
+
+
+def _main_concrete_record(result: Any, item: Mapping[str, Any], artifacts: "_ReceiptArtifacts") -> Dict[str, Any]:
+    """The record of a promoted concrete counterexample the main decision adopted."""
+
+    from scripts.function_tracer_pcode.authority.decision.not_eq_promotion import PromotionState
+
+    _setting, authority = _promotion(result)
+    if authority is None or authority.judgment.state is not PromotionState.PROMOTED:
+        raise ValueError("a main concrete NOT_EQ without its PROMOTED authority")
+    receipt_digest = item.get("evidence_id")
+    evidence = authority.payload["evidence"]
+    if artifacts.get(receipt_digest) != evidence["record_digest"]:
+        raise ValueError("the main concrete evidence is not the promoted receipt")
+    decision = result.decision_receipt
+    return build_record(
+        lane=ContractLane.UNCONDITIONAL,
+        inputs=authority.payload["basis"]["inputs"],
+        binding={
+            "result_occurrence_id": decision.result_occurrence_id,
+            "decision_receipt_digest": decision.receipt_digest,
+            "conditional_receipt_digest": None,
+            "evidence_receipt_digest": receipt_digest,
+            "proof_artifact_digest": None,
+            "formula_digest": None,
+            "model_digest": None,
+            "evidence_record_digest": evidence["record_digest"],
+        },
+        manifest=authority.payload["manifest"],
+        promotion=_promotion_field(result, concrete=True),
+    )
+
+
 def _main_records(
     result: Any, candidate: Any, session: Any, eq_side: bool, manifest: Mapping[str, Any],
 ) -> List[Dict[str, Any]]:
     from scripts.function_tracer_pcode.authority.lifecycle.production_signals import committed_safe_counterexample
 
     scope = getattr(candidate, "obligation_scope", None)
-    receipt_digests = tuple(getattr(candidate, "decisive_proof_receipt_digests", ()) or ())
-    artifact_digests = tuple(getattr(candidate, "decisive_proof_artifact_digests", ()) or ())
-    if len(receipt_digests) != len(artifact_digests):
-        raise ValueError("candidate decisive receipts and artifacts do not pair up")
+    artifacts = _receipt_artifacts(result, candidate)
     records = []
     decision = result.decision_receipt
     for _index, item in _unblocked_disequivalence(scope):
+        if item.get("proof_kind") == "CONCRETE_COUNTEREXAMPLE":
+            records.append(_main_concrete_record(result, item, artifacts))
+            continue
         if item.get("proof_kind") != "SAFE_COUNTEREXAMPLE":
             raise ValueError(f"unknown unconditional NOT_EQ proof kind: {item.get('proof_kind')}")
         receipt_digest = item.get("evidence_id")
-        if receipt_digest not in receipt_digests:
+        if receipt_digest not in artifacts:
             raise ValueError("the scope's NOT_EQ evidence is not a decisive receipt of the candidate")
-        artifact = artifact_digests[receipt_digests.index(receipt_digest)]
+        artifact = artifacts[receipt_digest]
         committed = committed_safe_counterexample(session)
         formula = model = None
         detail = "no_committed_counterexample"
@@ -127,6 +224,7 @@ def _main_records(
                 "evidence_record_digest": None,
             },
             manifest=manifest,
+            promotion=_promotion_field(result, concrete=False),
         ))
     return records
 
@@ -178,6 +276,7 @@ def _conditional_records(
                     "evidence_record_digest": None,
                 },
                 manifest=manifest,
+                promotion=_promotion_field(result, concrete=False),
             ))
         elif kind == "CONDITIONAL_CONCRETE_COUNTEREXAMPLE":
             column = getattr(result, "conditional_concrete_evidence", None)
@@ -209,6 +308,7 @@ def _conditional_records(
                     "evidence_record_digest": payload.get("record_digest"),
                 },
                 manifest=manifest,
+                promotion=_promotion_field(result, concrete=True),
             ))
         else:
             raise ValueError(f"unknown conditional NOT_EQ proof kind: {kind}")

@@ -603,7 +603,10 @@ def _concrete_replay_options(args):
     budget = getattr(args, "concrete_replay_budget", 60.0)
     if getattr(args, "no_concrete_replay", False) or budget is None or float(budget) <= 0:
         return None
-    return ConcreteReplayOptions(budget_seconds=float(budget))
+    promotion = getattr(args, "concrete_main_promotion", "off")
+    return ConcreteReplayOptions(
+        budget_seconds=float(budget), main_promotion=promotion if promotion in ("off", "on") else "off",
+    )
 
 
 def _analysis_deadline_seconds(args) -> Optional[float]:

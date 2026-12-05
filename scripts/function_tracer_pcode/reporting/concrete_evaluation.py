@@ -384,7 +384,10 @@ def _contract_refs(payload: Mapping[str, Any]) -> Dict[str, Any]:
             for name, value in premise.get("payload") or ():
                 if name in ("languages", "compiler_specs"):
                     pcode[name] = list(value)
+    promotion = mapping(bundle.get("concrete_promotion_authority"))
     return {
+        # Issue #344 PR-B: the promotion authority the decision was made with (setting on only)
+        "promotion_authority": promotion,
         "decision_receipt": mapping(payload.get("decision_receipt")),
         "conditional_receipt": (
             {key: value for key, value in conditional.items() if key != "assumption_set"} if conditional else None
@@ -1470,11 +1473,15 @@ def _sparing_from_scope(
     """The declarations that spared evidence ``index`` -- recomputed from the scope and the registry."""
 
     sparing = set()
+    # a declaration sets a row aside as DISJOINT (admitted for the lane) or, in the main
+    # lane, as DECLARATION_NOT_ADMITTED_FOR_LANE (declared and disjoint, admitted for the
+    # conditional lane only); both are listed, with the lanes the registry admits
+    set_aside = ("DISJOINT", "DECLARATION_NOT_ADMITTED_FOR_LANE")
     for cause in scope.get("causes") or ():
         if not isinstance(cause, Mapping):
             continue
         bases = cause.get("bases") or ()
-        if index < len(bases) and bases[index] == "DISJOINT":
+        if index < len(bases) and bases[index] in set_aside:
             reason = reason_of.get(cause.get("cause_id"))
             declaration = registry.declaration_for(reason) if reason else None
             if declaration is None:
@@ -1558,6 +1565,13 @@ def contract_join_problems(f: PairFacts, column: Mapping[str, Any], registry: An
         index, item = located
         if item.get("proof_kind") != inputs["proof_kind"]:
             problems.append("join_proof_kind")
+        promotion = record.get("promotion") or {}
+        authority = refs.get("promotion_authority")
+        if promotion.get("setting") == "on" and promotion.get("authority_digest") is not None and (
+            not isinstance(authority, Mapping) or authority.get("authority_digest") != promotion["authority_digest"]
+            or (authority.get("judgment") or {}).get("state") != promotion.get("judgment")
+        ):
+            problems.append("join_promotion_authority")
         if inputs["family"] == "SMT_COUNTEREXAMPLE":
             if lane == "UNCONDITIONAL":
                 receipt_row = decisive.get(binding["evidence_receipt_digest"])
@@ -1568,7 +1582,19 @@ def contract_join_problems(f: PairFacts, column: Mapping[str, Any], registry: An
                 ):
                     problems.append("join_counterexample_replay")
             continue
-        evidence = f.concrete_evidence_column
+        if lane == "UNCONDITIONAL":
+            # a promoted concrete receipt: its evidence is the promotion authority's, and the
+            # decisive receipt names that record (it has no decisive event of its own)
+            evidence = authority.get("evidence") if isinstance(authority, Mapping) else None
+            receipt_row = decisive.get(binding["evidence_receipt_digest"])
+            if receipt_row is None or receipt_row.get("proof_kind") != "CONCRETE_COUNTEREXAMPLE" or (
+                receipt_row.get("proof_artifact_digest") != binding["evidence_record_digest"]
+            ):
+                problems.append("join_decisive_receipt")
+            if promotion.get("judgment") != "PROMOTED":
+                problems.append("join_promotion_authority")
+        else:
+            evidence = f.concrete_evidence_column
         if not isinstance(evidence, Mapping) or binding["evidence_record_digest"] != evidence.get("record_digest"):
             problems.append("join_evidence_record")
             continue

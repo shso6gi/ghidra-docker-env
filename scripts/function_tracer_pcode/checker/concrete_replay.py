@@ -68,6 +68,13 @@ class ConcreteReplayOptions:
     budget_seconds: float = 60.0
     run_time_limit_seconds: float = 20.0
     step_limit: int = 300_000
+    #: Issue #344 (E5 PR-B): whether a concrete counterexample may be promoted to the
+    #: main verdict (``off`` by default; the runners refuse ``on`` before any pair runs)
+    main_promotion: str = "off"
+
+    def __post_init__(self) -> None:
+        if self.main_promotion not in ("off", "on"):
+            raise ValueError("concrete main promotion is 'off' or 'on'")
 
 
 def concrete_execution_setting(
@@ -107,6 +114,8 @@ def concrete_execution_setting(
         "run_time_limit_seconds": None if options is None else float(options.run_time_limit_seconds),
         "step_limit": None if options is None else int(options.step_limit),
         "analysis_deadline_seconds": deadline,
+        # Issue #344: recorded only when on (an off record is the one it always was)
+        **({"main_promotion": "on"} if options is not None and options.main_promotion == "on" else {}),
     }
 
 

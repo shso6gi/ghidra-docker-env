@@ -131,6 +131,7 @@ def replay_recorded_pair(
     configure_checker: Optional[Callable[[Any], None]] = None,
     analysis_deadline: Any = None,
     concrete_recording: Optional[Mapping[str, Any]] = None,
+    main_promotion: str = "off",
 ) -> ReplayOutcome:
     """記録と同じ production path を、記録済み object の上で 1 回走らせる。
 
@@ -193,7 +194,11 @@ def replay_recorded_pair(
             recorded_return_use_scan,
         )
 
-        checker.concrete_replay = ConcreteReplayOptions(**concrete_recording["options"])
+        # Issue #344 (E5 PR-B, AC 15): the promotion setting of the replay (off as recorded,
+        # or on to replay the production path with the promotion judgment)
+        checker.concrete_replay = ConcreteReplayOptions(
+            **{**concrete_recording["options"], "main_promotion": main_promotion},
+        )
         if analysis_deadline is None:
             analysis_deadline = DeadlinePolicy(float(concrete_recording["analysis_deadline_seconds"]))
         sides = {id(left): "left", id(right): "right"}

@@ -854,6 +854,10 @@ class _ResultDiagnosticsView:
             yield "concrete_producer", concrete_producer
         # Issue #344 (E5): the NOT_EQ contract builder's state (attached / failed / over_bound).
         # Only on a pair with a NOT_EQ.  判定には効かない観測。
+        # Issue #344 (E5 PR-B): the promotion judgment (only with the setting on)
+        concrete_promotion = _base_value(base, "concrete_promotion", None, falsy=True)
+        if concrete_promotion is not None:
+            yield "concrete_promotion", concrete_promotion
         not_eq_contract = _base_value(base, "not_eq_contract", None, falsy=True)
         if not_eq_contract is not None:
             yield "not_eq_contract", not_eq_contract
