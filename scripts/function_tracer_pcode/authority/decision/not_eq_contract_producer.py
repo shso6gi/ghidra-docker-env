@@ -68,8 +68,18 @@ def _m2_payload(formula_digest: Optional[str], session: Any, detail: str) -> Map
     return binding.to_json()
 
 
+def _check_registry(scope: Any, registry: Any) -> None:
+    """The scope was judged under the registry the record reads its declarations from."""
+
+    if scope is None:
+        return
+    recorded = scope.to_json().get("guard_registry_digest")
+    if recorded != registry.digest:
+        raise ValueError("the obligation scope was judged under another guard registry")
+
+
 def _main_records(
-    result: Any, candidate: Any, session: Any, eq_side: bool, manifest_digest: str,
+    result: Any, candidate: Any, session: Any, eq_side: bool, manifest: Mapping[str, Any],
 ) -> List[Dict[str, Any]]:
     from scripts.function_tracer_pcode.authority.lifecycle.production_signals import committed_safe_counterexample
 
@@ -116,13 +126,13 @@ def _main_records(
                 "model_digest": model,
                 "evidence_record_digest": None,
             },
-            manifest_digest=manifest_digest,
+            manifest=manifest,
         ))
     return records
 
 
 def _conditional_records(
-    result: Any, projection: Any, registry: Any, eq_side: bool, manifest_digest: str,
+    result: Any, projection: Any, registry: Any, eq_side: bool, manifest: Mapping[str, Any],
 ) -> List[Dict[str, Any]]:
     scope = getattr(result, "conditional_obligation_scope", None)
     receipt = result.conditional_decision_receipt
@@ -167,7 +177,7 @@ def _conditional_records(
                     "model_digest": None,
                     "evidence_record_digest": None,
                 },
-                manifest_digest=manifest_digest,
+                manifest=manifest,
             ))
         elif kind == "CONDITIONAL_CONCRETE_COUNTEREXAMPLE":
             column = getattr(result, "conditional_concrete_evidence", None)
@@ -198,7 +208,7 @@ def _conditional_records(
                     "model_digest": None,
                     "evidence_record_digest": payload.get("record_digest"),
                 },
-                manifest_digest=manifest_digest,
+                manifest=manifest,
             ))
         else:
             raise ValueError(f"unknown conditional NOT_EQ proof kind: {kind}")
@@ -230,21 +240,23 @@ def build_not_eq_contract(
     try:
         registry = production_guard_registry() if registry is None else registry
         manifest = production_research_premise_manifest() if manifest is None else manifest
-        eq_side = _eq_side_present(
-            getattr(candidate, "obligation_scope", None),
-            getattr(result, "conditional_obligation_scope", None),
-        )
+        main_scope = getattr(candidate, "obligation_scope", None)
+        conditional_scope = getattr(result, "conditional_obligation_scope", None)
+        _check_registry(main_scope, registry)
+        _check_registry(conditional_scope, registry)
+        eq_side = _eq_side_present(main_scope, conditional_scope)
+        manifest_payload = manifest.to_json()
         if main_not_eq:
-            records = _main_records(result, candidate, session, eq_side, manifest.digest)
+            records = _main_records(result, candidate, session, eq_side, manifest_payload)
             lane = ContractLane.UNCONDITIONAL
         else:
-            records = _conditional_records(result, projection, registry, eq_side, manifest.digest)
+            records = _conditional_records(result, projection, registry, eq_side, manifest_payload)
             lane = ContractLane.CONDITIONAL
         if not records:
             raise ValueError(f"a {lane.value} NOT_EQ without an unblocked NOT_EQ evidence")
         column = build_column(
             result_occurrence_id=result.decision_receipt.result_occurrence_id,
-            manifest=manifest.to_json(),
+            manifest=manifest_payload,
             records=records,
         )
     except (TypeError, ValueError, KeyError, AttributeError, AssertionError) as exc:

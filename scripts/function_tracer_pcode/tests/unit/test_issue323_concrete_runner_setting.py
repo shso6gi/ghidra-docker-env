@@ -143,7 +143,12 @@ def test_the_module_cli_prints_the_values_then_the_arguments(capsys):
     assert out[: len(policy.MANIFEST_KEYS)] == [
         f"{key}={value}" for key, value in _resolve()[0].manifest_fields().items()
     ]
-    assert out[len(policy.MANIFEST_KEYS):] == ["cli_arg=--concrete-replay-budget", "cli_arg=60"]
+    contracts = len(policy.RESULT_CONTRACT_KEYS)
+    # Issue #344: the result contracts this code writes, declared before any pair runs
+    assert out[len(policy.MANIFEST_KEYS): len(policy.MANIFEST_KEYS) + contracts] == [
+        f"{key}={value}" for key, value in policy.result_contract_fields().items()
+    ]
+    assert out[len(policy.MANIFEST_KEYS) + contracts:] == ["cli_arg=--concrete-replay-budget", "cli_arg=60"]
 
 
 def test_the_module_cli_exits_1_on_refusal(capsys):

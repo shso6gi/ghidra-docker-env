@@ -27,7 +27,7 @@ def test_manifest_digest_moves_with_a_component_version(monkeypatch):
     with pytest.raises(TypeError):
         research_premises.build_research_premise_manifest(ghidra_version="")
     names = research_premises.manifest_component_names()
-    for name in ("pcode.ghidra", "pcode.executor", "abi.models", "observation.fp_comparison",
+    for name in ("pcode.ghidra", "pcode.executor", "abi.models", "abi.model_ids", "concrete.input_candidate", "observation.fp_comparison",
                  "ub.monitor_table", "ub.input_validity", "observation.claim", "ub.smt_constraint_builder",
                  "domain.allowed_differences", "domain.input", "contract.not_eq"):
         assert name in names
@@ -36,9 +36,18 @@ def test_manifest_digest_moves_with_a_component_version(monkeypatch):
 # ------------------------------------------------------------------ producer
 
 
+def _registry_digest():
+    from scripts.function_tracer_pcode.authority.decision.obligation_scope import production_guard_registry
+
+    return production_guard_registry().digest
+
+
 class _Scope:
-    def __init__(self, evidence, causes=()):
-        self._payload = {"evidence": list(evidence), "causes": list(causes)}
+    def __init__(self, evidence, causes=(), registry_digest=None):
+        self._payload = {
+            "evidence": list(evidence), "causes": list(causes),
+            "guard_registry_digest": registry_digest or _registry_digest(),
+        }
 
     def to_json(self):
         return self._payload
@@ -95,7 +104,7 @@ def _build(result, candidate, session):
 
     return build_not_eq_contract(
         result, candidate=candidate, projection=SimpleNamespace(c_active_base=()), session=session,
-        manifest=build_research_premise_manifest(ghidra_version="unavailable"),
+        manifest=build_research_premise_manifest(ghidra_version="12.0.1"),
     )
 
 
@@ -109,11 +118,24 @@ def test_producer_binds_the_main_smt_record_to_the_committed_counterexample_and_
     (record,) = payload["records"]
     assert record["lane"] == "UNCONDITIONAL"
     assert record["binding"]["formula_digest"] == _formula()
-    assert record["inputs"]["m2"]["path"] == "PAIRWISE_QUERY"
+    assert record["binding"]["model_digest"] == "M" * 64
     assert record["binding"]["proof_artifact_digest"] == "A" * 64
     assert record["binding"]["decision_receipt_digest"] == "D" * 64
     assert record["inputs"]["m2"]["state"] == "BOUND"
+    assert record["inputs"]["m2"]["path"] == "PAIRWISE_QUERY"
     assert record["validity"]["level"] == "V0"
+    states = {item["condition"]: (item["state"], item["basis"]) for item in record["conditions"]}
+    assert states["PREMISE_MANIFEST_CONSISTENT"] == ("ESTABLISHED", "MANIFEST_CONSISTENT")
+
+
+def test_producer_fails_closed_on_a_scope_judged_under_another_registry():
+    """Positive control: the declarations are read from the registry the scope was judged under."""
+
+    candidate = _candidate()
+    candidate.obligation_scope = _Scope(candidate.obligation_scope.to_json()["evidence"], registry_digest="0" * 64)
+    column, state = _build(_main_result(), candidate, _session_with_commit())
+    assert column is None and state["state"] == "failed"
+    assert "another guard registry" in state["error"]
 
 
 def test_producer_records_unbound_m2_when_the_commit_is_another_artifact_or_unrecorded():
@@ -181,7 +203,7 @@ def _build_conditional(result, rows=()):
     return build_not_eq_contract(
         result, candidate=SimpleNamespace(obligation_scope=_Scope([])), projection=SimpleNamespace(c_active_base=rows),
         session=SimpleNamespace(domain_signal_state={}),
-        manifest=build_research_premise_manifest(ghidra_version="unavailable"),
+        manifest=build_research_premise_manifest(ghidra_version="12.0.1"),
     )
 
 
@@ -225,6 +247,7 @@ def test_producer_records_a_conditional_smt_counterexample_with_its_assumptions(
     # the lane keeps no model of its counterexample: M2 cannot be bound to it
     assert record["inputs"]["m2"]["state"] == "UNBOUND"
     assert record["inputs"]["m2"]["detail"] == "conditional_lane_keeps_no_counterexample_model"
+    assert record["binding"]["model_digest"] is None
     assert record["validity"]["means"]["M2"] == "UNBOUND"
     built, state = _build_conditional(_conditional_result("CONDITIONAL_SAFE_COUNTEREXAMPLE"))
     assert built is None and state["state"] == "failed"

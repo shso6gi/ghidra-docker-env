@@ -16,13 +16,25 @@ only under the same premises.
   (``unavailable`` without a JVM: unit tests).
 * The manifest is **recorded**, not yet bound into the execution identity: E6
   (identity v7) binds it.  Nothing here is a decision input.
+
+What belongs here and what does not (the responsibility split):
+
+* here -- premises **common to every pair** of a run: versions of the semantics,
+  the executor, the rules, and the **table** of ABI models (its digest and the
+  ids it defines);
+* not here -- facts of **one pair or one side**: the program, the language id,
+  the compiler spec id and the ABI id a run used.  Those are facts of the E3
+  evidence (``core.sides``, ``core.versions``) and of the conditional receipt's
+  ``CONCRETE_PCODE_SEMANTICS`` premise; a NOT_EQ contract record carries them
+  per side and checks them against this manifest (an ABI id the table does not
+  define, or an evidence version the manifest does not name, is a mismatch).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from scripts.function_tracer_pcode.authority.contracts import authority_digest
 
@@ -40,25 +52,48 @@ def _ghidra_version() -> str:
     try:
         import jpype  # noqa: F401
     except ImportError:
-        return "unavailable"
+        return UNAVAILABLE
     try:
         if not jpype.isJVMStarted():
-            return "unavailable"
+            return UNAVAILABLE
         from scripts.function_tracer_pcode.ghidra.concrete_executor import PcodeEmulatorExecutor
 
         return str(PcodeEmulatorExecutor._ghidra_version())
     except (ImportError, AttributeError, RuntimeError):
-        return "unavailable"
+        return UNAVAILABLE
+
+
+def _abi_models() -> Tuple[Any, ...]:
+    from scripts.function_tracer_pcode.concrete import abi
+
+    return tuple(sorted(
+        (value for value in vars(abi).values() if type(value) is abi.AbiModel),
+        key=lambda model: model.abi_id.value,
+    ))
 
 
 def _abi_models_digest() -> str:
-    from scripts.function_tracer_pcode.concrete import abi
+    return authority_digest([repr(model) for model in _abi_models()])
 
-    models = sorted(
-        (value for value in vars(abi).values() if type(value) is abi.AbiModel),
-        key=lambda model: model.abi_id.value,
-    )
-    return authority_digest([repr(model) for model in models])
+
+def _abi_model_ids() -> str:
+    return ",".join(model.abi_id.value for model in _abi_models())
+
+
+#: The manifest component each E3 evidence version (``core.versions``) must equal.
+EVIDENCE_VERSION_COMPONENTS: Mapping[str, str] = {
+    "adapter": "concrete.adapter",
+    "executor": "pcode.executor",
+    "ghidra": "pcode.ghidra",
+    "input_candidate": "concrete.input_candidate",
+    "input_validity": "ub.input_validity",
+    "observation_claim": "observation.claim",
+    "ub_monitor_table": "ub.monitor_table",
+}
+
+#: The value of a component the process could not read (e.g. no JVM).  A manifest
+#: holding it is recorded but not consistent (the contract says so).
+UNAVAILABLE = "unavailable"
 
 
 @dataclass(frozen=True)
@@ -80,6 +115,7 @@ def build_research_premise_manifest(*, ghidra_version: str) -> ResearchPremiseMa
     """The manifest for ``ghidra_version`` (pure but for the version constants it reads)."""
 
     from scripts.function_tracer_pcode.authority.decision.not_eq_contract import NOT_EQ_CONTRACT_VERSION
+    from scripts.function_tracer_pcode.concrete.input_candidate import INPUT_CANDIDATE_VERSION
     from scripts.function_tracer_pcode.concrete.input_validity import INPUT_VALIDITY_VERSION
     from scripts.function_tracer_pcode.concrete.observation_claim import OBSERVATION_CLAIM_VERSION
     from scripts.function_tracer_pcode.concrete.ub_monitor import UB_MONITOR_TABLE_VERSION
@@ -91,8 +127,10 @@ def build_research_premise_manifest(*, ghidra_version: str) -> ResearchPremiseMa
     if type(ghidra_version) is not str or not ghidra_version:
         raise TypeError("the manifest names the Ghidra version (or 'unavailable')")
     components = (
+        ("abi.model_ids", _abi_model_ids()),
         ("abi.models", _abi_models_digest()),
         ("concrete.adapter", CONCRETE_PROOF_ADAPTER_VERSION),
+        ("concrete.input_candidate", INPUT_CANDIDATE_VERSION),
         ("contract.not_eq", NOT_EQ_CONTRACT_VERSION),
         ("domain.allowed_differences", ALLOWED_DIFFERENCES_VERSION),
         ("domain.input", INPUT_DOMAIN_VERSION),
@@ -106,11 +144,67 @@ def build_research_premise_manifest(*, ghidra_version: str) -> ResearchPremiseMa
         ("ub.smt_constraint_binding", UB_CONSTRAINT_BINDING_VERSION),
         ("ub.smt_constraint_builder", UB_CONSTRAINT_BUILDER_VERSION),
     )
-    digest = authority_digest({
+    return ResearchPremiseManifest(components, manifest_digest(components))
+
+
+def manifest_digest(components: Sequence[Tuple[str, str]]) -> str:
+    """The digest of a manifest's components (sorted by name)."""
+
+    return authority_digest({
         "schema": RESEARCH_PREMISE_MANIFEST_SCHEMA,
-        "components": [[name, version] for name, version in components],
+        "components": [[str(name), str(version)] for name, version in sorted(components)],
     })
-    return ResearchPremiseManifest(components, digest)
+
+
+def validate_manifest_payload(payload: Any) -> Mapping[str, str]:
+    """The strict reader of a serialized manifest: its components (``ValueError`` otherwise).
+
+    Exact keys and schema, exactly the component names this code defines, string
+    values, and the digest recomputed from the components (never taken as given).
+    """
+
+    if not isinstance(payload, Mapping) or set(payload) != {"schema", "components", "digest"}:
+        raise ValueError("research premise manifest keys")
+    if payload["schema"] != RESEARCH_PREMISE_MANIFEST_SCHEMA:
+        raise ValueError("unknown research premise manifest schema")
+    components = payload["components"]
+    if not isinstance(components, Mapping) or tuple(sorted(components)) != tuple(sorted(manifest_component_names())):
+        raise ValueError("research premise manifest components")
+    if any(type(value) is not str or not value for value in components.values()):
+        raise ValueError("research premise manifest component values")
+    if manifest_digest(tuple(components.items())) != payload["digest"]:
+        raise ValueError("research premise manifest digest")
+    return dict(components)
+
+
+def manifest_consistency(
+    components: Mapping[str, str],
+    *,
+    evidence_versions: Optional[Mapping[str, Any]] = None,
+    abi_ids: Sequence[Any] = (),
+) -> Tuple[str, Tuple[str, ...]]:
+    """Whether a record's premises are the manifest's: ``("consistent" | "unavailable" | "mismatch", refs)``.
+
+    ``unavailable`` -- a component this process could not read;
+    ``mismatch`` -- an evidence version that is not the manifest's component, or an
+    ABI id the manifest's ABI table does not define (``refs`` name them).
+    """
+
+    unavailable = tuple(sorted(name for name, value in components.items() if value == UNAVAILABLE))
+    if unavailable:
+        return "unavailable", unavailable
+    mismatched = []
+    if evidence_versions is not None:
+        for key, component in EVIDENCE_VERSION_COMPONENTS.items():
+            if evidence_versions.get(key) != components.get(component):
+                mismatched.append(component)
+        unknown = sorted(set(evidence_versions) - set(EVIDENCE_VERSION_COMPONENTS))
+        mismatched += [f"evidence.versions.{key}" for key in unknown]
+    defined = set(str(components.get("abi.model_ids", "")).split(","))
+    mismatched += [f"abi_id:{abi_id}" for abi_id in abi_ids if abi_id not in defined]
+    if mismatched:
+        return "mismatch", tuple(mismatched)
+    return "consistent", ()
 
 
 @lru_cache(maxsize=1)
@@ -126,13 +220,18 @@ def manifest_component_names() -> Tuple[str, ...]:
 
 __all__ = [
     "ALLOWED_DIFFERENCES_VERSION",
+    "EVIDENCE_VERSION_COMPONENTS",
     "FP_COMPARISON_CONTRACT_VERSION",
     "INPUT_DOMAIN_VERSION",
     "OBSERVED_BEHAVIOUR_VERSION",
     "RESEARCH_PREMISE_MANIFEST_SCHEMA",
+    "UNAVAILABLE",
     "ResearchPremiseManifest",
     "build_research_premise_manifest",
+    "manifest_consistency",
+    "manifest_digest",
     "manifest_component_names",
     "production_research_premise_manifest",
+    "validate_manifest_payload",
 ]
 

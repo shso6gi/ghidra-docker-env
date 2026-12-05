@@ -98,8 +98,11 @@ class NotEqContractCondition(str, Enum):
     NO_OPEN_HAZARD = "NO_OPEN_HAZARD"
     #: no EQ-side proof of the pair (decisive or conditional) stands next to the NOT_EQ
     NO_EQ_SIDE_EVIDENCE = "NO_EQ_SIDE_EVIDENCE"
-    #: the research premise manifest is recorded
-    PREMISE_MANIFEST_BOUND = "PREMISE_MANIFEST_BOUND"
+    #: the record's premises are the research premise manifest's: every component
+    #: was read, and (concrete) every evidence version and ABI id is the manifest's
+    PREMISE_MANIFEST_CONSISTENT = "PREMISE_MANIFEST_CONSISTENT"
+    #: the manifest is bound into the execution identity (E6); recording it is not binding it
+    PREMISE_MANIFEST_IN_IDENTITY = "PREMISE_MANIFEST_IN_IDENTITY"
 
 
 class ConditionBasis(str, Enum):
@@ -135,7 +138,10 @@ class ConditionBasis(str, Enum):
     HAZARDS_CLEAR = "HAZARDS_CLEAR"
     NO_EQ_RECEIPT = "NO_EQ_RECEIPT"
     EQ_RECEIPT_PRESENT = "EQ_RECEIPT_PRESENT"
-    MANIFEST_DIGEST = "MANIFEST_DIGEST"
+    MANIFEST_CONSISTENT = "MANIFEST_CONSISTENT"
+    MANIFEST_COMPONENT_UNAVAILABLE = "MANIFEST_COMPONENT_UNAVAILABLE"
+    MANIFEST_EVIDENCE_MISMATCH = "MANIFEST_EVIDENCE_MISMATCH"
+    E6_IDENTITY_NOT_IMPLEMENTED = "E6_IDENTITY_NOT_IMPLEMENTED"
 
 
 class ContractFamily(str, Enum):
@@ -305,13 +311,23 @@ def validity_of(inputs: Mapping[str, Any]) -> Dict[str, Any]:
     return {"level": level.value, "means": dict(sorted(means.items()))}
 
 
-def assess_conditions(inputs: Mapping[str, Any], *, manifest_digest: Optional[str]) -> List[Dict[str, Any]]:
+def assess_conditions(inputs: Mapping[str, Any], *, manifest: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """Every condition's state, basis and references (the one rule; pure).
 
     ``inputs`` is a record's ``inputs`` member (see ``smt_inputs`` /
-    ``concrete_inputs``).  Raises ``ValueError`` / ``KeyError`` / ``TypeError``
-    on an input it cannot read (the caller does not attach such a record).
+    ``concrete_inputs``); ``manifest`` is the column's serialized research
+    premise manifest (read strictly here).  Raises ``ValueError`` / ``KeyError``
+    / ``TypeError`` on an input it cannot read (the caller does not attach such a
+    record).
     """
+
+    from scripts.function_tracer_pcode.authority.decision.research_premises import (
+        manifest_consistency,
+        validate_manifest_payload,
+    )
+
+    components = validate_manifest_payload(manifest)
+    manifest_digest = manifest["digest"]
 
     C, S, B = NotEqContractCondition, ConditionState, ConditionBasis
     family = ContractFamily(inputs["family"])
@@ -407,12 +423,25 @@ def assess_conditions(inputs: Mapping[str, Any], *, manifest_digest: Optional[st
         S.UNESTABLISHED if eq_side else S.ESTABLISHED,
         B.EQ_RECEIPT_PRESENT if eq_side else B.NO_EQ_RECEIPT,
     ))
-    out.append(_condition(
-        C.PREMISE_MANIFEST_BOUND,
-        S.ESTABLISHED if manifest_digest else S.UNCHECKED,
-        B.MANIFEST_DIGEST,
-        (manifest_digest,),
-    ))
+    if family is ContractFamily.CONCRETE_COUNTEREXAMPLE:
+        consistency, refs = manifest_consistency(
+            components,
+            evidence_versions=inputs["versions"],
+            abi_ids=[side.get("abi_id") for side in inputs["run_sides"]],
+        )
+    else:
+        consistency, refs = manifest_consistency(components)
+    if consistency == "consistent":
+        out.append(_condition(C.PREMISE_MANIFEST_CONSISTENT, S.ESTABLISHED, B.MANIFEST_CONSISTENT, (manifest_digest,)))
+    else:
+        out.append(_condition(
+            C.PREMISE_MANIFEST_CONSISTENT,
+            S.UNESTABLISHED,
+            B.MANIFEST_COMPONENT_UNAVAILABLE if consistency == "unavailable" else B.MANIFEST_EVIDENCE_MISMATCH,
+            (manifest_digest, *refs),
+        ))
+    # E6 binds the manifest into the execution identity; until then it is only recorded
+    out.append(_condition(C.PREMISE_MANIFEST_IN_IDENTITY, S.UNCHECKED, B.E6_IDENTITY_NOT_IMPLEMENTED))
     if [item["condition"] for item in out] != [item.value for item in NotEqContractCondition]:
         raise AssertionError("assess_conditions lists every condition once, in order")
     return out
@@ -473,6 +502,16 @@ def concrete_inputs(
             "fp_to_integer": states.get("FP_TO_INTEGER"),
             "trunc": trunc,
         })
+    # the per-side facts of the runs (not premises of the manifest: plan v2 §4.2)
+    run_sides = [
+        {
+            "language_id": side.get("language_id"),
+            "compiler_spec_id": side.get("compiler_spec_id"),
+            "abi_id": side.get("abi_id"),
+            "program_sha256": side.get("program_sha256"),
+        }
+        for side in core["sides"]
+    ]
     observation_sides = []
     for side in observation.get("sides") or ():
         observation_sides.append({
@@ -508,6 +547,8 @@ def concrete_inputs(
             [str(reason), sorted(str(lane) for lane in lanes)] for reason, lanes in sparing_declarations
         ),
         "hazard_facts": sides,
+        "run_sides": run_sides,
+        "versions": {str(key): value for key, value in sorted(dict(core["versions"]).items())},
         "residual_assumptions": sorted({
             str(premise.get("kind")) for premise in core.get("premises") or () if isinstance(premise, Mapping)
         }),
@@ -523,9 +564,12 @@ def build_record(
     lane: ContractLane,
     inputs: Mapping[str, Any],
     binding: Mapping[str, Any],
-    manifest_digest: Optional[str],
+    manifest: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    """One NOT_EQ's contract record (plain data, with its digest)."""
+    """One NOT_EQ's contract record (plain data, with its digest).
+
+    ``manifest`` is the serialized research premise manifest the column carries.
+    """
 
     body = {
         "schema": NOT_EQ_CONTRACT_RECORD_SCHEMA,
@@ -534,7 +578,7 @@ def build_record(
         "binding": {key: binding.get(key) for key in sorted(binding)},
         "inputs": dict(inputs),
         "validity": validity_of(inputs),
-        "conditions": assess_conditions(inputs, manifest_digest=manifest_digest),
+        "conditions": assess_conditions(inputs, manifest=manifest),
         "promotion": {"setting": "off", "judgment": "NOT_EVALUATED"},
     }
     if ContractFamily(inputs["family"]) is ContractFamily.CONCRETE_COUNTEREXAMPLE:
@@ -583,6 +627,64 @@ def not_eq_contract_payload(column: Any, *, receipt: Any) -> Mapping[str, Any]:
     return payload
 
 
+#: The binding of every record (``None`` where the family / lane has no such object).
+BINDING_KEYS = frozenset({
+    "result_occurrence_id", "decision_receipt_digest", "conditional_receipt_digest",
+    "evidence_receipt_digest", "proof_artifact_digest", "formula_digest", "model_digest",
+    "evidence_record_digest",
+})
+
+_M2_KEYS = frozenset({
+    "version", "state", "formula_digest", "path", "constraint_set_digest", "builder_version",
+    "requested", "kinds", "kind_counts", "rows", "detail",
+})
+
+
+def _validate_binding(record: Mapping[str, Any], family: "ContractFamily") -> None:
+    """The record's own joins: its binding, its inputs and its M2 name the same objects."""
+
+    from scripts.function_tracer_pcode.proof.ub.binding import (
+        UB_CONSTRAINT_BINDING_VERSION,
+        BindingState,
+        SmtQueryPath,
+    )
+
+    binding = record["binding"]
+    inputs = record["inputs"]
+    lane = ContractLane(record["lane"])
+    if not isinstance(binding, Mapping) or set(binding) != BINDING_KEYS:
+        raise ValueError("NOT_EQ contract binding keys")
+    for key in ("result_occurrence_id", "decision_receipt_digest", "evidence_receipt_digest"):
+        if type(binding[key]) is not str or not binding[key]:
+            raise ValueError(f"NOT_EQ contract binding without {key}")
+    if (lane is ContractLane.CONDITIONAL) != (type(binding["conditional_receipt_digest"]) is str):
+        raise ValueError("NOT_EQ contract binding: a conditional receipt exactly on the conditional lane")
+    if family is ContractFamily.CONCRETE_COUNTEREXAMPLE:
+        if lane is not ContractLane.CONDITIONAL:
+            raise ValueError("a concrete NOT_EQ contract record is conditional (promotion is PR-B)")
+        if not binding["evidence_record_digest"] or binding["evidence_record_digest"] != inputs["evidence_record_digest"]:
+            raise ValueError("NOT_EQ contract binding: evidence record digest")
+        if any(binding[key] is not None for key in ("proof_artifact_digest", "formula_digest", "model_digest")):
+            raise ValueError("NOT_EQ contract binding: a concrete record names no SMT object")
+        return
+    if binding["evidence_record_digest"] is not None:
+        raise ValueError("NOT_EQ contract binding: an SMT record names no evidence record")
+    if not binding["proof_artifact_digest"] or binding["proof_artifact_digest"] != inputs["proof_artifact_digest"]:
+        raise ValueError("NOT_EQ contract binding: proof artifact digest")
+    m2 = inputs["m2"]
+    if not isinstance(m2, Mapping) or set(m2) != _M2_KEYS or m2["version"] != UB_CONSTRAINT_BINDING_VERSION:
+        raise ValueError("NOT_EQ contract M2 record")
+    state = BindingState(m2["state"])
+    if m2["path"] is not None:
+        SmtQueryPath(m2["path"])
+    if state is BindingState.BOUND:
+        # a bound M2 names the formula of the committed counterexample, whose model is bound too
+        if m2["path"] is None or not binding["formula_digest"] or not binding["model_digest"]:
+            raise ValueError("NOT_EQ contract binding: a bound M2 without its counterexample")
+        if m2["formula_digest"] != binding["formula_digest"]:
+            raise ValueError("NOT_EQ contract binding: the M2 record is of another formula")
+
+
 _RECORD_KEYS = frozenset({
     "schema", "version", "lane", "binding", "inputs", "validity", "conditions", "promotion", "record_digest",
 })
@@ -603,13 +705,18 @@ def validate_column(payload: Any) -> None:
     body = {key: payload[key] for key in payload if key != "column_digest"}
     if authority_digest(body) != payload["column_digest"]:
         raise ValueError("NOT_EQ contract column digest")
+    from scripts.function_tracer_pcode.authority.decision.research_premises import validate_manifest_payload
+
     manifest = payload["manifest"]
-    if not isinstance(manifest, Mapping) or not manifest.get("digest"):
-        raise ValueError("NOT_EQ contract manifest")
+    components = validate_manifest_payload(manifest)
+    if components.get("contract.not_eq") != payload["version"]:
+        raise ValueError("NOT_EQ contract manifest names another contract version")
     records = payload["records"]
     if not isinstance(records, list) or not 1 <= len(records) <= MAX_NOT_EQ_CONTRACT_RECORDS:
         raise ValueError("NOT_EQ contract records")
     families = set()
+    if len({record.get("lane") for record in records if isinstance(record, Mapping)}) != 1:
+        raise ValueError("the records of one NOT_EQ contract column share one lane")
     for record in records:
         if not isinstance(record, Mapping):
             raise ValueError("NOT_EQ contract record")
@@ -629,7 +736,7 @@ def validate_column(payload: Any) -> None:
         families.add(family)
         if record["validity"] != validity_of(inputs):
             raise ValueError("NOT_EQ contract validity does not follow its inputs")
-        if record["conditions"] != assess_conditions(inputs, manifest_digest=manifest["digest"]):
+        if record["conditions"] != assess_conditions(inputs, manifest=manifest):
             raise ValueError("NOT_EQ contract conditions do not follow their inputs")
         if ("hazards" in record) != (family is ContractFamily.CONCRETE_COUNTEREXAMPLE):
             raise ValueError("NOT_EQ contract hazards")
@@ -641,12 +748,14 @@ def validate_column(payload: Any) -> None:
             ConditionBasis(item["basis"])
         if record["promotion"] != {"setting": "off", "judgment": "NOT_EVALUATED"}:
             raise ValueError("NOT_EQ contract promotion (PR-A records no judgment)")
+        _validate_binding(record, family)
         if record["binding"].get("result_occurrence_id") != payload["result_occurrence_id"]:
             raise ValueError("NOT_EQ contract record does not join its pair occurrence")
 
 
 __all__ = [
     "ADMITTED_VALUE_CLASSES",
+    "BINDING_KEYS",
     "ConditionBasis",
     "ConditionState",
     "ContractFamily",
