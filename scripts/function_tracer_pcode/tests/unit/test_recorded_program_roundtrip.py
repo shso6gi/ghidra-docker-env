@@ -547,6 +547,79 @@ def test_recorded_objects_share_identity_and_java_equality_classes():
     assert hash(other_program.getMemory()) == hash(first)
 
 
+def _per_call_payload(mode):
+    payload = _minimal_payload({
+        "attr:getMemory": {"v": {"kind": "method"}},
+        "call:getMemory()": {"v": {"kind": "ref", "id": "o2"}},
+    })
+    payload["header"]["recording_mode"]["wrapper_identity"] = mode
+    payload["objects"]["o2"] = {
+        "kind": "ghidra.program.model.address.GenericAddress", "eq_group": 7,
+        "members": {},
+    }
+    return payload
+
+
+def test_a_per_call_recording_replays_a_fresh_wrapper_per_access_like_jpype():
+    """Issue #325 (E4 PR-B): JPype hands out a new wrapper for every access to a
+    Java object (equal, same hash, never ``is``).  A ``per_call`` recording replays
+    that: analysis code comparing wrappers with ``is`` takes the production path.
+    The roots (program, decompiler) are passed once and stay one object."""
+
+    program = recorded_program_from_payload(_per_call_payload("per_call"))
+    first, second = program.getMemory(), program.getMemory()
+    assert first is not second
+    assert first == second and hash(first) == hash(second)
+    assert program is program.decompiler._rec_context.instance("o0")
+    # an ``interned`` recording (and one without the key) keeps one object per id
+    interned = recorded_program_from_payload(_per_call_payload("interned"))
+    assert interned.getMemory() is interned.getMemory()
+    legacy = _per_call_payload("interned")
+    del legacy["header"]["recording_mode"]["wrapper_identity"]
+    legacy_program = recorded_program_from_payload(legacy)
+    assert legacy_program.getMemory() is legacy_program.getMemory()
+
+
+def test_a_per_call_recorder_hands_out_fresh_proxies_of_one_entry():
+    from scripts.function_tracer_pcode.tests.tools import record_pcode_fixture
+
+    class _FakeJava:
+        pass
+
+    recorder = record_pcode_fixture.Recorder.__new__(record_pcode_fixture.Recorder)
+    recorder.per_call_wrappers = True
+    recorder._fresh_proxies = []
+    recorder._proxies = ["interned"]
+    recorder._identity = {id(_FakeJava): 0}
+
+    class _Identity(dict):
+        def get(self, value):
+            return super().get(id(value))
+
+    recorder._identity = _Identity({id(_FakeJava): 0})
+    recorder._entries = [{"eq_group": 3}]
+    first = recorder.proxy_for(_FakeJava)
+    second = recorder.proxy_for(_FakeJava)
+    assert first is not second and first == second and hash(first) == hash(second)
+    # kept alive: an ``id()`` is never reused within one recording
+    assert recorder._fresh_proxies == [first, second]
+    recorder.per_call_wrappers = False
+    assert recorder.proxy_for(_FakeJava) == "interned"
+
+
+def test_fixture_schema_names_the_wrapper_identity_modes_only():
+    for mode in ("interned", "per_call"):
+        fixture_schema.validate_fixture(_per_call_payload(mode))
+    with pytest.raises(fixture_schema.RecordedFixtureInvalid):
+        fixture_schema.validate_fixture(_per_call_payload("shared"))
+    with pytest.raises(fixture_schema.RecordedFixtureInvalid):
+        fixture_schema.validate_fixture(_per_call_payload(1))
+    unknown = _per_call_payload("per_call")
+    unknown["header"]["recording_mode"]["wrappers"] = "per_call"
+    with pytest.raises(fixture_schema.RecordedFixtureInvalid):
+        fixture_schema.validate_fixture(unknown)
+
+
 # --- fixture の直列化 / schema -----------------------------------------------
 
 

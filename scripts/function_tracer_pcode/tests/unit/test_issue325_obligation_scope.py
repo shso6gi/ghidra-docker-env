@@ -257,15 +257,20 @@ def test_one_evidence_per_proof_kind_is_recorded():
 
 def test_the_production_registry_declares_only_what_e4_added():
     # E1 declared nothing; E4 adds one domain per commit (C2: SAT-safety, pinned in
-    # test_issue325_e4_sat_safety_migration.py).  Every other reason guards every fact.
+    # test_issue325_e4_sat_safety_migration.py; C3: loop, C4: call-effect, pinned in
+    # test_issue325_e4_loop_call_declarations.py).  Every other reason guards every fact.
     registry = production_guard_registry()
     assert registry.declared_reason_ids() == tuple(sorted(item.reason_id for item in PRODUCTION_GUARD_DECLARATIONS))
     assert registry.declared_reason_ids() == (
         "counterexample_analysis_safety_unproven",
         "counterexample_partition_replay_ambiguous",
         "counterexample_replay_unproven",
+        "loop_exact_summary_relation_unproven",
+        "pure_call_semantics_unproven",
+        "recurrence_proposal_validation_unproven",
     )
-    assert registry.guards_for("recurrence_proposal_validation_unproven") is None
+    assert registry.guards_for("loop_summary_structure_correspondence_unproven") is None
+    assert registry.guards_for("callsite_correspondence_unproven") is None
 
 
 def test_a_declaration_is_validated():

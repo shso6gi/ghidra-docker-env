@@ -44,6 +44,7 @@ import hashlib
 import json
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
@@ -130,11 +131,97 @@ def _parameter_storage_shift(patcher: SimplePatcher, capture: "Capture") -> None
     capture.analysis_transform = shift
 
 
+#: The loop-summary fallback reasons the pairwise comparator returns, by the
+#: reason the loop domain maps them to (``authority.domains.loop_recurrence``).
+LOOP_EXACT_FALLBACK = "counted_loop_summary_expression_proof_missing"
+LOOP_STRUCTURE_FALLBACK = "loop_summary_shape_mismatch"
+
+
+def _recurrence_proposal_altered(patcher: SimplePatcher, capture: "Capture") -> None:
+    """Loop (declared, ``LOOP_SUMMARY_VALIDITY``): the structural recurrence
+    summarizer proposes a **different closed form** -- every proposed return
+    value is offset by one.  The proposal stays quarantined (nothing validates
+    it), so ``recurrence_proposal_validation_unproven`` still names a proposal,
+    now another one (another digest).  What the obligation guarantees -- that
+    the proposed summary is the loop's value -- is false for the altered one;
+    a concrete difference that relied on it would change."""
+    from scripts.function_tracer_pcode.analysis.recurrence.summarizer import StructuralRecurrenceSummarizer
+    from scripts.function_tracer_pcode.core.expression import Expression
+
+    original = StructuralRecurrenceSummarizer.try_summarize_function
+
+    def altered(self, function, high_function, analysis):
+        summary = original(self, function, high_function, analysis)
+        if summary is None:
+            return None
+        returns, note = summary
+        shifted = []
+        for item in returns:
+            value = item.value
+            size = int(getattr(value, "size", 0) or 4)
+            offset = Expression.binary_op("INT_ADD", value, Expression.constant(1, size=size))
+            offset.size = size
+            shifted.append(replace(item, value=offset))
+        capture.notes.append(f"recurrence_proposal_altered:{len(shifted)}")
+        return shifted, note
+
+    patcher.setattr(StructuralRecurrenceSummarizer, "try_summarize_function", altered)
+
+
+def _loop_relation_retyped(target: str) -> Callable[[SimplePatcher, "Capture"], None]:
+    def perturb(patcher: SimplePatcher, capture: "Capture") -> None:
+        """Loop (``loop_exact_summary_relation_unproven`` declared,
+        ``loop_summary_structure_correspondence_unproven`` not): the pairwise
+        comparator of two loop summaries reports every unproven relation as one
+        fallback reason, so the loop rows change type (exact relation vs
+        structural correspondence).  The analyses are not touched."""
+        from scripts.function_tracer_pcode.proof.strategies.pairwise import PairwiseStrategy
+
+        original = PairwiseStrategy._loop_summary_safe_fallback_reason_for_values
+
+        def retyped(self, left, right, **kwargs):
+            reason = original(self, left, right, **kwargs)
+            if reason is None:
+                return None
+            capture.notes.append(f"{reason}->{target}")
+            return target
+
+        patcher.setattr(PairwiseStrategy, "_loop_summary_safe_fallback_reason_for_values", retyped)
+
+    return perturb
+
+
+def _call_eligibility_widened(patcher: SimplePatcher, capture: "Capture") -> None:
+    """Call-effect (``pure_call_semantics_unproven`` declared): every Phase 2 direct
+    call obligation is ineligible for one more reason -- its callee is not a total,
+    trap-free scalar function (``callee_not_total_trap_free_scalar_effect``, a
+    ``pure_call_semantics_unproven`` code).  The producer of the call-semantics rows
+    sees a callee it cannot model as a value function; the analyses are not touched."""
+    from scripts.function_tracer_pcode.proof.call_effect import obligations
+
+    original = obligations._phase2_direct_call_eligibility
+    extra = "callee_not_total_trap_free_scalar_effect"
+
+    def widened(obligation, left_by_id, right_by_id):
+        eligibility = original(obligation, left_by_id, right_by_id)
+        blockers = tuple(getattr(eligibility, "blockers", ()) or ())
+        if extra in blockers:
+            return eligibility
+        capture.notes.append("call_eligibility_widened")
+        return replace(eligibility, status="ineligible", blockers=blockers + (extra,))
+
+    patcher.setattr(obligations, "_phase2_direct_call_eligibility", widened)
+
+
 PERTURBATIONS: Mapping[str, Callable[[SimplePatcher, "Capture"], None]] = {
     "none": _none,
     "sat_unsafety_facts": _sat_unsafety_facts,
     "sat_replay_type": _sat_replay_type,
     "parameter_storage_shift": _parameter_storage_shift,
+    "recurrence_proposal_altered": _recurrence_proposal_altered,
+    "loop_relation_as_exact": _loop_relation_retyped(LOOP_EXACT_FALLBACK),
+    "loop_relation_as_structure": _loop_relation_retyped(LOOP_STRUCTURE_FALLBACK),
+    "call_eligibility_widened": _call_eligibility_widened,
 }
 
 
@@ -148,6 +235,8 @@ class Capture:
         self.calls: List[Dict[str, Any]] = []
         self.phase_entries: List[Any] = []
         self.analysis_transform: Optional[Callable[[Any], Any]] = None
+        #: what a perturbation did (that it reached its producer at all)
+        self.notes: List[str] = []
 
     def install(self, patcher: SimplePatcher) -> None:
         from scripts.function_tracer_pcode.checker import concrete_replay
@@ -326,6 +415,8 @@ def run(case_dir: Path, *, case_id: str, perturbation: str, pin: Optional[List[i
             "core": comparable_core(core), "input_values": list((core.get("difference") or {}).get("input", {}).get("values") or ()),
         },
         "adapter_calls": len(capture.calls),
+        "perturbation_notes": sorted(set(capture.notes)),
+        "perturbation_note_count": len(capture.notes),
         "analysis_surface": None if last is None else analysis_surface(last["analyses"]),
         "pinned": None,
     }

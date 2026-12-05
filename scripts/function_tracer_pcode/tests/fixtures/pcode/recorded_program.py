@@ -86,6 +86,12 @@ class _RecordedContext:
         self.objects = payload["objects"]
         self.roots = payload["roots"]
         self.instances: dict = {}
+        # Issue #325 (E4 PR-B): a ``per_call`` recording hands out a fresh wrapper per
+        # access (as JPype does); the roots stay one object each (passed once)
+        self.fresh_wrappers: List["RecordedObject"] = []
+        self.per_call_wrappers = (
+            fixture_schema.wrapper_identity(self.header) == fixture_schema.WRAPPER_IDENTITY_PER_CALL
+        )
         self.missing_accesses: List[MissingAccess] = []
         self.access_log: List[Tuple[str, str]] = []
         # 状態を持つ API の observation 列を、記録された呼び出し順で返すための
@@ -95,6 +101,12 @@ class _RecordedContext:
     def instance(self, object_id: str) -> "RecordedObject":
         existing = self.instances.get(object_id)
         if existing is not None:
+            if self.per_call_wrappers and type(existing) is RecordedObject:
+                # a fresh wrapper of the same recorded object: equal, same hash, not ``is``
+                fresh = RecordedObject(self, object_id, self.objects[object_id])
+                # kept alive like the recorder's: ``id()`` is never reused within a replay
+                self.fresh_wrappers.append(fresh)
+                return fresh
             return existing
         entry = self.objects.get(object_id)
         if entry is None:

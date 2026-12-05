@@ -171,7 +171,18 @@ validator は fixture 側で次を検査する:
 `ghidra_version` / `pyghidra_version` / `binary{binary_id,
 eqbench_relative_path, sha256, size, kind}` / `eqbench{upstream_url, commit}` /
 `target{function_name, entry}` / `recording_mode{identical_fast_path,
-connector}`。
+connector[, wrapper_identity]}`。
+
+`recording_mode.wrapper_identity`（Issue #325 E4 PR-B、省略時は `interned`）は、記録器が
+Ghidra object を解析へどう渡したかを表す。
+
+- `interned`（従来）: 1 つの Java object に 1 つの proxy。`a.getX() is a.getX()` が真になる。
+- `per_call`（`--wrapper-identity per_call`）: access のたびに新しい proxy を渡す。JPype の
+  production の挙動（同じ Java object の wrapper は `==`・`hash` が等しいが `is` ではない）と同じ。
+  解析が wrapper を `is` で比べる箇所（例: `_same_placeholder_varnode` の `getHigh()` の比較）も
+  production と同じ経路を通る。記録器と再生器は作った wrapper を最後まで保持するので、`id()` は
+  1 回の記録・再生の中で再利用されない（`id()` を key にした cache の当たり外れが記録と再生で一致する）。
+- 再生器は header の mode に従う。root（program / decompiler）は 1 つの object のまま。
 
 ### working root と upstream provenance は別の事実
 

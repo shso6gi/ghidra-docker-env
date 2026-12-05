@@ -15,7 +15,9 @@ removed from the lane's projection, no declaration).
 """
 from __future__ import annotations
 
+import collections
 import json
+import types
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -280,6 +282,14 @@ def _lane(concrete=None, **extra) -> Dict[str, Any]:
     return lane
 
 
+#: Reasons no E4 declaration covers (the return-width domain, R_V = 0): the rows that hold
+#: a confirmed difference back in these fixtures, whatever E4 declares.
+HELD_A = "return_width_provenance_unavailable"
+HELD_B = "return_observation_contract_unproven"
+#: A declared loop reason (E4 C3): spared like SAT-safety.
+DECLARED_LOOP = "recurrence_proposal_validation_unproven"
+
+
 def _populate(builder: TreeBuilder, scope: str = "production") -> None:
     """One pair per situation the report has to tell apart."""
     on = builder.on
@@ -290,23 +300,24 @@ def _populate(builder: TreeBuilder, scope: str = "production") -> None:
 
     builder = type("Scoped", (), {"pair": staticmethod(scoped)})()
     confirmed = _concrete(True, [_replay("CONFIRMED", "INT")]) if on else None
-    # 1. confirmed, only SAT-safety blocked -> conditional NOT_EQ
+    # 1. confirmed, only declared rows (SAT-safety; with the production registry also a
+    #    recurrence proposal, E4 C3) -> conditional NOT_EQ
     builder.pair(NEQ_SAMPLE, "f", "N_B1", "O_B1", outcome="UNKNOWN",
                  conditional="NOT_EQ" if on else None,
                  lane=_lane(confirmed, conditional_lane="issued") if on else _lane(),
-                 rows=[_row(SAT)])
+                 rows=[_row(SAT)] + ([_row(DECLARED_LOOP, "blocks_decision")] if scope == "production" else []))
     # 2. confirmed, a recurrence row remains -> held at conditional UNKNOWN
     builder.pair(NEQ_SAMPLE, "f", "N_B2", "O_B2", outcome="UNKNOWN",
                  conditional="UNKNOWN" if on else None,
                  lane=_lane(confirmed, conditional_lane="issued") if on else _lane(),
-                 rows=[_row(SAT), _row("recurrence_proposal_validation_unproven", "blocks_decision"),
+                 rows=[_row(SAT), _row(HELD_A, "blocks_decision"),
                        _row("outcome_path_region_completeness_unproven", "blocks_equivalence")])
     # 3. confirmed (other function), two other reasons remain
     builder.pair(NEQ_SAMPLE, "g", "N_B1", "O_B1", outcome="UNKNOWN",
                  conditional="UNKNOWN" if on else None,
                  lane=_lane(confirmed, conditional_lane="issued") if on else _lane(),
-                 rows=[_row(SAT), _row("recurrence_proposal_validation_unproven"),
-                       _row("pure_call_semantics_unproven")])
+                 rows=[_row(SAT), _row(HELD_A),
+                       _row(HELD_B)])
     # 4. replayed, no evidence: one hazard and one time limit
     nothing = _concrete(False, [
         _replay("NO_EVIDENCE", "RUN_HAS_HAZARD:side0:UNDEFINED_MEMORY_READ", "w2"),
@@ -399,14 +410,14 @@ def test_confirmed_pairs_held_back_are_broken_down_by_remaining_reason(trees):
     # blocks_equivalence rows never hold a NOT_EQ back; SAT-safety is not applicable to a
     # concrete difference (its declared guards; read from the scope record, not a list)
     assert blocked["per_reason"] == {
-        "recurrence_proposal_validation_unproven": {
+        HELD_A: {
             "pairs": 2, "function_pairs": 2, "sole_remaining_reason_pairs": 1},
-        "pure_call_semantics_unproven": {
+        HELD_B: {
             "pairs": 1, "function_pairs": 1, "sole_remaining_reason_pairs": 0},
     }
     assert blocked["combinations"] == {
-        "recurrence_proposal_validation_unproven": 1,
-        "pure_call_semantics_unproven,recurrence_proposal_validation_unproven": 1,
+        HELD_A: 1,
+        HELD_B + "," + HELD_A: 1,
     }
     assert blocked["reconstruction"] == {
         "record_agrees": 4, "record_disagrees": 0, "rebuild_agrees": 4, "rebuild_disagrees": 0,
@@ -416,14 +427,72 @@ def test_confirmed_pairs_held_back_are_broken_down_by_remaining_reason(trees):
     registry = production_guard_registry()
     assert blocked["scope"]["registry_digest"] == registry.digest
     assert blocked["scope"]["record_registry_digests"] == {registry.digest: 4}
-    assert {item["reason_id"] for item in blocked["scope"]["declarations"]} == set(SAT_SAFETY_TYPED_REASON_IDS)
-    # the confirmed differences issued while SAT-safety rows were active (non-applicability)
+    assert {item["reason_id"] for item in blocked["scope"]["declarations"]} == set(registry.declared_reason_ids())
+    assert set(SAT_SAFETY_TYPED_REASON_IDS) <= set(registry.declared_reason_ids())
+    # the confirmed differences issued while declared rows were active (non-applicability)
     spared = blocked["spared"]
     assert spared["pairs"] == 2 and spared["function_pairs"] == 2
-    assert spared["per_reason"] == {"counterexample_analysis_safety_unproven": {
-        "pairs": 2, "causes": 2, "function_pairs": 2}}
+    assert spared["per_reason"] == {
+        "counterexample_analysis_safety_unproven": {"pairs": 2, "causes": 2, "function_pairs": 2},
+        DECLARED_LOOP: {"pairs": 1, "causes": 1, "function_pairs": 1},
+    }
     assert spared["input_origins"] == {"smt_witness": 2}
     assert spared["by_label"]["Eq"] == {"pairs": 0, "function_pairs": 0}
+
+
+def test_the_spared_tracking_table_names_every_spared_not_eq(trees, tmp_path):
+    """Issue #325 AC15 (E4 PR-B): one row per conditional NOT_EQ a declared row did not
+    block -- the spared causes and their guards, the reliance, the residual assumptions,
+    the input (origin, values, V), the observation and the runs."""
+    baseline, treatment = (ce.load_tree(path) for path in trees)
+    rows = ce.spared_rows(treatment, baseline)
+    header = rows[0].split("\t")
+    assert tuple(header) == ce.SPARED_TSV_COLUMNS
+    body = [dict(zip(header, row.split("\t"))) for row in rows[1:]]
+    spared = ce.build_report(*trees)["blocked"]["spared"]
+    assert len(body) == spared["pairs"] == 2
+    registry = production_guard_registry()
+    guards = {SAT: "SMT_MODEL_REALIZABILITY", DECLARED_LOOP: "LOOP_SUMMARY_VALIDITY"}
+    assert sorted(row["spared_reasons"] for row in body) == [SAT, SAT + ";" + DECLARED_LOOP]
+    for row in body:
+        reasons = row["spared_reasons"].split(";")
+        assert row["guards"] == ";".join(f"{reason}={guards[reason]}" for reason in reasons)
+        assert all(item.endswith(":DISJOINT") for item in row["spared_causes"].split(";"))
+        assert row["record_registry"] == registry.digest[:16]
+        assert row["baseline_conditional"] in ("NONE", "UNKNOWN")
+        assert row["change"] == {"NONE": ce.SPARED_CHANGE_NO_BASELINE_CONDITIONAL,
+                                 "UNKNOWN": ce.SPARED_CHANGE_NEW}[row["baseline_conditional"]]
+        assert row["input_origin"] == "smt_witness"
+        assert row["relies_on"] and row["input_validity"].count("/") == 1
+    # the aggregates over the same pairs
+    assert sum(spared["input_validity"].values()) == spared["pairs"]
+    assert 0 <= spared["relies_on_type_hypothesis"] <= spared["pairs"]
+    # new and existing NOT_EQ are split, never summed: the classes partition the spared pairs
+    split = ce.build_report(*trees)["spared_against_baseline"]
+    assert sum(value["pairs"] for value in split.values()) == spared["pairs"]
+    for change, value in split.items():
+        assert value["pairs"] == sum(1 for row in body if row["change"] == change)
+        assert value["per_reason"] == dict(collections.Counter(
+            reason for row in body if row["change"] == change for reason in row["spared_reasons"].split(";")))
+    out = tmp_path / "s.tsv"
+    assert ce.main(["--baseline", str(trees[0]), "--treatment", str(trees[1]), "--spared", str(out)]) == ce.EXIT_OK
+    assert out.read_text().splitlines() == rows
+
+
+@pytest.mark.parametrize(("before", "change"), [
+    ("absent", "baseline_missing"),
+    (None, "new_no_baseline_conditional"),
+    ("UNKNOWN", "new"),
+    ("NOT_EQ", "existing"),
+    ("EQUIVALENT", "from_EQUIVALENT"),
+])
+def test_a_spared_not_eq_is_named_new_only_against_a_baseline_unknown(before, change):
+    """``--spared``'s ``change``: only a baseline conditional UNKNOWN is a new NOT_EQ; one that
+    was NOT_EQ already is ``existing``, and no baseline verdict is not counted as a transition."""
+    key = ("s", "f", "L", "R")
+    facts = {} if before == "absent" else {key: types.SimpleNamespace(conditional=before)}
+    assert ce.spared_change(key, types.SimpleNamespace(facts=facts)) == change
+    assert ce.spared_change(key, None) == ""
 
 
 def test_a_tree_written_before_e4_is_read_from_its_records_alone(tmp_path):
@@ -437,7 +506,7 @@ def test_a_tree_written_before_e4_is_read_from_its_records_alone(tmp_path):
     report = ce.build_report(off.close(), on.close())
     blocked = report["blocked"]
 
-    assert blocked["per_reason"]["recurrence_proposal_validation_unproven"]["pairs"] == 2
+    assert blocked["per_reason"][HELD_A]["pairs"] == 2
     assert blocked["reconstruction"]["record_agrees"] == 4
     assert blocked["reconstruction"]["rebuild_skipped"] == {"registry_differs": 4}
     assert blocked["spared"]["pairs"] == 0      # nothing was judged: the rows were removed
@@ -600,7 +669,7 @@ def _with_extra_pair(tmp_path, **kwargs):
 
 def test_a_record_that_contradicts_the_verdict_fails(tmp_path):
     # NOT_EQ issued although the record says an undeclared row blocks the concrete difference
-    report = _with_extra_pair(tmp_path, conditional="NOT_EQ", rows=[_row("pure_call_semantics_unproven")])
+    report = _with_extra_pair(tmp_path, conditional="NOT_EQ", rows=[_row(HELD_B)])
 
     assert report["blocked"]["reconstruction"]["record_disagrees"] == 1
     assert ce.report_exit_code(report) == ce.EXIT_INTEGRITY
@@ -609,7 +678,7 @@ def test_a_record_that_contradicts_the_verdict_fails(tmp_path):
 def test_a_record_its_rebuild_contradicts_fails(tmp_path):
     # the record spares an undeclared row (DISJOINT) and the verdict follows it: the record is
     # self-consistent, the rule rebuilt from the rows and the reliance is not
-    rows = [_row("pure_call_semantics_unproven")]
+    rows = [_row(HELD_B)]
     record = _scope_record(rows, _reliance(), "production")
     record["causes"][0]["bases"] = ["DISJOINT"]
     record["evidence"][0]["unblocked"] = True
@@ -632,7 +701,7 @@ def test_a_record_naming_a_cause_the_rows_do_not_have_fails(tmp_path):
 
 def test_a_pair_whose_external_lane_was_decisive_is_read_from_its_record(tmp_path):
     # the assumption discharge is not written row by row: no rebuild, the record decides
-    report = _with_extra_pair(tmp_path, conditional="UNKNOWN", rows=[_row(SAT), _row("pure_call_semantics_unproven")])
+    report = _with_extra_pair(tmp_path, conditional="UNKNOWN", rows=[_row(SAT), _row(HELD_B)])
     assert report["blocked"]["reconstruction"]["rebuild_agrees"] == 5
     off = TreeBuilder(tmp_path / "off2", "none", "0")
     on = TreeBuilder(tmp_path / "on2", "witness_replay", "60")
@@ -661,7 +730,7 @@ def test_an_eq_difference_is_reported_as_a_false_not_eq(tmp_path):
     off.pair(EQ_SAMPLE, "e", "B2", "B3", outcome="UNKNOWN", lane=_lane())
     on.pair(EQ_SAMPLE, "e", "B2", "B3", outcome="UNKNOWN", conditional="UNKNOWN",
             lane=_lane(_concrete(True, [_replay("CONFIRMED", "INT")]), conditional_lane="issued"),
-            rows=[_row(SAT), _row("pure_call_semantics_unproven")])
+            rows=[_row(SAT), _row(HELD_B)])
     det = ce.build_report(off.close(), on.close())["detection"]["treatment"]
 
     assert det["eq_false_not_eq"]["concrete_difference"] == 1
@@ -680,8 +749,7 @@ def test_the_cli_writes_json_and_tsv_and_returns_the_exit_code(trees, tmp_path, 
     assert len(rows) == 13  # header + 12 pairs
     header = rows[0].split("\t")
     assert header[13:] == ["remaining_blockers", "spared_reasons", "scope_check"]
-    held = [r for r in rows if r.split("\t")[13] == "pure_call_semantics_unproven,"
-            "recurrence_proposal_validation_unproven"]
+    held = [r for r in rows if r.split("\t")[13] == HELD_B + "," + HELD_A]
     assert len(held) == 1
     assert held[0].split("\t")[14:] == ["counterexample_analysis_safety_unproven", "record_ok/rebuilt_ok"]
     assert "COMPARABLE" in capsys.readouterr().out

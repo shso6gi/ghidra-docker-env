@@ -1,0 +1,300 @@
+{
+ "analyzer_programs": [
+  "N_B11",
+  "O_B9"
+ ],
+ "schema": "recorded-pcode-analysis-snapshot-v1",
+ "sides": {
+  "N_B11": [
+   {
+    "analysis_notes": [],
+    "effect_summary": {
+     "effects": [],
+     "has_unsupported_call": false,
+     "incomplete_reasons": [],
+     "parameter_names": [
+      "param_1"
+     ],
+     "synthetic_expr": null,
+     "unsupported_call_sites": []
+    },
+    "entry_point": "00100028",
+    "expansion_budget_truncations": [],
+    "function_name": "factorial",
+    "incomplete_control_flow": false,
+    "parameters": [
+     {
+      "data_type": "uint",
+      "index": 0,
+      "is_signed": false,
+      "name": "param_1",
+      "owner_entry_offset": 1048616,
+      "size": 4,
+      "storage": {
+       "base_register_name": "a0",
+       "base_register_size": 8,
+       "base_register_size_bits": 64,
+       "bit_offset_in_base": 32,
+       "is_register": true,
+       "offset": 36,
+       "register_name": "a0_lo",
+       "size": 4,
+       "size_bits": 32,
+       "space_name": "register"
+      }
+     }
+    ],
+    "program_is_big_endian": true,
+    "recovered_from_decompiler": false,
+    "return_abi_facts": {
+     "calling_convention": {
+      "source": "getModelName",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_calling_convention_v1",
+       "__stdcall"
+      ]
+     },
+     "declared_or_effective_return_type": {
+      "source": "ghidra_function_prototype_return_type",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_return_type_v1",
+       "/int",
+       4
+      ]
+     },
+     "return_storage_descriptor": {
+      "source": "ghidra_function_prototype.getReturnStorage",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_return_storage_v1",
+       [
+        [
+         "ghidra_return_storage_member_v1",
+         "register",
+         20,
+         4
+        ]
+       ]
+      ]
+     },
+     "schema_version": 1
+    },
+    "return_type": "int",
+    "return_type_provenance": {
+     "counterpart_return_type": null,
+     "declared_return_type_width": 32,
+     "object_derived": true,
+     "resolved_return_override_source": null,
+     "return_type": "int",
+     "return_type_source": "decompiler_return_type",
+     "signature_hypothesis_phase": null
+    },
+    "returns": [
+     {
+      "acceptance_status": null,
+      "address": "00100050",
+      "branch_index": 200,
+      "conditions": [
+       "(param_1 < 5)",
+       "(0 < param_1)",
+       "(not (1 < param_1))"
+      ],
+      "order_index": 0,
+      "pcode_identity": "00100050:t26",
+      "pcode_order": 2,
+      "pcode_time": 26,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "(1 * param_1)"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100050",
+      "branch_index": 100,
+      "conditions": [
+       "(param_1 < 5)",
+       "(not (0 < param_1))"
+      ],
+      "order_index": 1,
+      "pcode_identity": "00100050:t26",
+      "pcode_order": 2,
+      "pcode_time": 26,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "1"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100050",
+      "branch_index": 0,
+      "conditions": [
+       "(not (param_1 < 5))"
+      ],
+      "order_index": 2,
+      "pcode_identity": "00100050:t26",
+      "pcode_order": 2,
+      "pcode_time": 26,
+      "return_kind": "phi_expansion",
+      "validation_blockers": [],
+      "value": "0"
+     }
+    ],
+    "schema": "recorded-pcode-analysis-snapshot-v1",
+    "signedness_result": {
+     "evidence_summary": {
+      "excluded_fastpath": 0,
+      "ignored": 0,
+      "signed_medium": 0,
+      "signed_strong": 0,
+      "unsigned": 0
+     },
+     "opcode_counts": {},
+     "signedness": "unknown"
+    },
+    "unknown_event_reasons": []
+   }
+  ],
+  "O_B9": [
+   {
+    "analysis_notes": [
+     "effect_store_location_unmodeled",
+     "effect_call_argument_evidence",
+     "bounded_call_refinement_deferred_expanded",
+     "bounded_call_refinement"
+    ],
+    "effect_summary": {
+     "effects": [],
+     "has_unsupported_call": false,
+     "incomplete_reasons": [
+      "effect_store_location_unmodeled"
+     ],
+     "parameter_names": [
+      "param_1"
+     ],
+     "synthetic_expr": null,
+     "unsupported_call_sites": []
+    },
+    "entry_point": "001000c0",
+    "expansion_budget_truncations": [],
+    "function_name": "factorial",
+    "incomplete_control_flow": false,
+    "parameters": [
+     {
+      "data_type": "int",
+      "index": 0,
+      "is_signed": true,
+      "name": "param_1",
+      "owner_entry_offset": 1048768,
+      "size": 4,
+      "storage": {
+       "base_register_name": "a0",
+       "base_register_size": 8,
+       "base_register_size_bits": 64,
+       "bit_offset_in_base": 32,
+       "is_register": true,
+       "offset": 36,
+       "register_name": "a0_lo",
+       "size": 4,
+       "size_bits": 32,
+       "space_name": "register"
+      }
+     }
+    ],
+    "program_is_big_endian": true,
+    "recovered_from_decompiler": false,
+    "return_abi_facts": {
+     "calling_convention": {
+      "source": "getModelName",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_calling_convention_v1",
+       "__stdcall"
+      ]
+     },
+     "declared_or_effective_return_type": {
+      "source": "ghidra_function_prototype_return_type",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_return_type_v1",
+       "/undefined4",
+       4
+      ]
+     },
+     "return_storage_descriptor": {
+      "source": "ghidra_function_prototype.getReturnStorage",
+      "status": "PRESENT",
+      "value": [
+       "ghidra_return_storage_v1",
+       [
+        [
+         "ghidra_return_storage_member_v1",
+         "register",
+         20,
+         4
+        ]
+       ]
+      ]
+     },
+     "schema_version": 1
+    },
+    "return_type": "undefined4",
+    "return_type_provenance": {
+     "counterpart_return_type": null,
+     "declared_return_type_width": 32,
+     "object_derived": true,
+     "resolved_return_override_source": null,
+     "return_type": "undefined4",
+     "return_type_source": "undefined_decompiler_type",
+     "signature_hypothesis_phase": null
+    },
+    "returns": [
+     {
+      "acceptance_status": null,
+      "address": "00100148",
+      "branch_index": 0,
+      "conditions": [
+       "(param_1 < 1)"
+      ],
+      "order_index": 0,
+      "pcode_identity": "00100148:t86",
+      "pcode_order": 4,
+      "pcode_time": 86,
+      "return_kind": "exact",
+      "validation_blockers": [],
+      "value": "0"
+     },
+     {
+      "acceptance_status": null,
+      "address": "00100148",
+      "branch_index": 100,
+      "conditions": [
+       "(not (param_1 < 5))"
+      ],
+      "order_index": 1,
+      "pcode_identity": "00100148:t86",
+      "pcode_order": 4,
+      "pcode_time": 86,
+      "return_kind": "exact",
+      "validation_blockers": [],
+      "value": "0"
+     }
+    ],
+    "schema": "recorded-pcode-analysis-snapshot-v1",
+    "signedness_result": {
+     "evidence_summary": {
+      "excluded_fastpath": 0,
+      "ignored": 0,
+      "signed_medium": 0,
+      "signed_strong": 0,
+      "unsigned": 0
+     },
+     "opcode_counts": {},
+     "signedness": "unknown"
+    },
+    "unknown_event_reasons": []
+   }
+  ]
+ }
+}

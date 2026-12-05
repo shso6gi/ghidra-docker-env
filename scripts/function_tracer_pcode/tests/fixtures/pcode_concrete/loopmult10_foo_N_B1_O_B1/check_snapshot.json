@@ -1,0 +1,35 @@
+{
+ "binary1_name": "new-arm64-clang-O0",
+ "binary2_name": "old-arm64-clang-O0",
+ "c_active_reason_ids": [
+  "counterexample_analysis_safety_unproven",
+  "counterexample_analysis_safety_unproven",
+  "outcome_path_region_completeness_unproven",
+  "outcome_path_region_completeness_unproven",
+  "recurrence_proposal_validation_unproven",
+  "recurrence_proposal_validation_unproven"
+ ],
+ "canonical_outcome": "UNKNOWN",
+ "conditional_outcome": "UNKNOWN",
+ "decisive_proof_kinds": [],
+ "decisive_proof_provenance_kind": null,
+ "error_kind": null,
+ "final_outcome": "UNKNOWN",
+ "function1_name": "foo",
+ "function2_name": "foo",
+ "identical_fast_path_disposition": null,
+ "is_equivalent": null,
+ "q_open_proof_kinds": [
+  "counterexample_safety",
+  "counterexample_safety",
+  "recurrence_transition_termination_validation",
+  "recurrence_transition_termination_validation",
+  "unary_outcome_path_region_completeness",
+  "unary_outcome_path_region_completeness"
+ ],
+ "schema": "recorded-pcode-check-snapshot-v1",
+ "stage_path": [
+  "S_PAIRWISE",
+  "S_MONOLITHIC_FALLBACK"
+ ]
+}
