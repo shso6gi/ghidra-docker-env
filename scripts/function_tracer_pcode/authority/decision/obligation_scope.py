@@ -133,6 +133,10 @@ class ScopeBasis(str, Enum):
     INTERSECTS = "INTERSECTS"
     #: guards and reliance share nothing (spares: non-applicability)
     DISJOINT = "DISJOINT"
+    #: guards and reliance share nothing, but the reason's declaration is not
+    #: admitted for this lane (blocks; Issue #344: a declaration backed for the
+    #: conditional column is not, by that alone, backed for the main verdict)
+    DECLARATION_NOT_ADMITTED_FOR_LANE = "DECLARATION_NOT_ADMITTED_FOR_LANE"
 
 
 _SPARING_BASES = frozenset({ScopeBasis.EFFECT_NOT_APPLICABLE, ScopeBasis.DISJOINT})
@@ -193,6 +197,11 @@ class GuardDeclaration:
     guards: FrozenSet[FactKind]
     basis: str
     target_scope: Optional[GuardTargetScope] = None
+    #: The lanes whose evidence the declaration may spare (Issue #344).  The
+    #: conditional column only by default: a declaration is admitted for the
+    #: main verdict (``Lane.UNCONDITIONAL``) only by naming it here, with the
+    #: evidence that lane requires.
+    admitted_lanes: FrozenSet["Lane"] = frozenset({Lane.CONDITIONAL})
 
     def __post_init__(self) -> None:
         if type(self.reason_id) is not str or not self.reason_id:
@@ -206,7 +215,14 @@ class GuardDeclaration:
             raise ValueError("guards name concrete fact kinds (UNKNOWN_PROVENANCE is not a fact)")
         if self.target_scope is not None and type(self.target_scope) is not GuardTargetScope:
             raise TypeError("a guard declaration's target scope is an exact GuardTargetScope")
+        lanes = frozenset(self.admitted_lanes)
+        if not lanes or any(type(lane) is not Lane for lane in lanes):
+            raise TypeError("a guard declaration is admitted for one or more exact Lane values")
         object.__setattr__(self, "guards", guards)
+        object.__setattr__(self, "admitted_lanes", lanes)
+
+    def admits(self, lane: "Lane") -> bool:
+        return lane in self.admitted_lanes
 
     def to_json(self) -> Mapping[str, Any]:
         return {
@@ -214,6 +230,7 @@ class GuardDeclaration:
             "guards": sorted(kind.value for kind in self.guards),
             "basis": self.basis,
             "target_scope": None if self.target_scope is None else self.target_scope.value,
+            "admitted_lanes": sorted(lane.value for lane in self.admitted_lanes),
         }
 
 
@@ -290,7 +307,9 @@ _SAT_SAFETY_DECLARATION_BASIS = (
     "SMT_MODEL_REALIZABILITY handle). Representative pair: tests/fixtures/pcode_concrete/"
     "loopmult10_foo_N_B10_O_B10. Metamorphic: tests/unit/test_issue325_e4_concrete_metamorphic.py "
     "(the SAT-safety producer reaches the evidence only through the choice of analysis, which the "
-    "reliance records). counterexample_replay_unproven has no natural representative pair; it is "
+    "reliance records as TYPE_HYPOTHESIS; the storage that choice yields is not checked by the runs beyond "
+    "refusing an argument register left out, and stays the residual assumption CONCRETE_CALLING_CONVENTION). "
+    "counterexample_replay_unproven has no natural representative pair; it is "
     "declared because AC11 reproduces the C2 contract for all three, and the metamorphic replay that "
     "turns every blocker into the replay type backs it."
 )
@@ -305,8 +324,10 @@ _LOOP_SUMMARY_DECLARATION_BASIS = (
     "instructions and reads no summary.  A quarantined proposal's content never enters the returns, "
     "the parameters or the return facts the concrete adapter reads; its presence only selects the "
     "analysis path (no bounded refinement while it is open, analysis.returns.analyze_function), and "
-    "what that path yields is read as PARAMETER_STORAGE / RETURN_* facts the reliance records and the "
-    "runs re-check (an argument register left out is an undefined read, a refusal).  "
+    "what that path yields is read as PARAMETER_STORAGE / RETURN_* facts the reliance records.  The runs "
+    "refuse only an argument register left out (an undefined read); a wrong storage, width or observation "
+    "position is not detected and stays a residual assumption (CONCRETE_CALLING_CONVENTION / "
+    "CONCRETE_RETURN_OBSERVATION).  "
     "Boundary: tests/unit/test_issue325_e4_scope_mechanism.py (no production code creates a "
     "LOOP_SUMMARY_VALIDITY handle).  Representative pairs (natural: the row active, the concrete "
     "difference confirmed after SMT witnesses whose runs returned equal registers): "
@@ -328,8 +349,10 @@ _CALL_EFFECT_DECLARATION_BASIS = (
     "(LEFT_PROGRAM_CODE / CALL_TARGET_NOT_KNOWN_ENTRY), a trap is not RETURNED, a read of writable "
     "image memory is a hazard.  Indirect paths: the callee's recovered parameters feed the caller's "
     "implicit pass-through parameters and the bounded call refinement shapes the returns the "
-    "parameters are synchronized from; both are read as PARAMETER_STORAGE, which the reliance records "
-    "and the runs re-check (an argument register left out is an undefined read, a refusal).  "
+    "parameters are synchronized from; both are read as PARAMETER_STORAGE, which the reliance records.  "
+    "The runs refuse only an argument register left out (an undefined read); a wrong storage, width or "
+    "observation position is not detected and stays a residual assumption (CONCRETE_CALLING_CONVENTION / "
+    "CONCRETE_RETURN_OBSERVATION).  "
     "Boundary: tests/unit/test_issue325_e4_scope_mechanism.py (no production code creates a "
     "CALL_EFFECT_SUMMARY handle).  Representative pair (natural: the row active, the concrete "
     "difference confirmed after an SMT witness whose runs returned equal registers): "
@@ -523,9 +546,46 @@ def judge_scope_basis(
     return ScopeBasis.DISJOINT
 
 
-def _judge(row: Any, evidence: ScopedEvidence, registry: SealedGuardRegistry) -> ScopeBasis:
+def judge_scope_basis_for_lane(
+    *,
+    lane: Lane,
+    decision_effect: Any,
+    reason_id: Any,
+    side: DecisionSide,
+    reliance_basis: RelianceBasis,
+    refs: Iterable[FactRef],
+    registry: SealedGuardRegistry,
+) -> ScopeBasis:
+    """``judge_scope_basis`` with the lane's admission of the declaration (Issue #344).
+
+    A row the lane-free rule spares as ``DISJOINT`` still blocks when its
+    reason's declaration is not admitted for ``lane``
+    (``DECLARATION_NOT_ADMITTED_FOR_LANE``).  Every other basis is the
+    lane-free rule's (they either block already or do not depend on a
+    declaration).  The authority and the report rebuild call this function.
+    """
+
+    if type(lane) is not Lane:
+        raise TypeError("a scope judgment names an exact Lane")
+    basis = judge_scope_basis(
+        decision_effect=decision_effect,
+        reason_id=reason_id,
+        side=side,
+        reliance_basis=reliance_basis,
+        refs=refs,
+        registry=registry,
+    )
+    if basis is ScopeBasis.DISJOINT:
+        declaration = registry.declaration_for(reason_id)
+        if declaration is None or not declaration.admits(lane):
+            return ScopeBasis.DECLARATION_NOT_ADMITTED_FOR_LANE
+    return basis
+
+
+def _judge(row: Any, evidence: ScopedEvidence, registry: SealedGuardRegistry, lane: Lane) -> ScopeBasis:
     reliance = evidence.relies_on
-    return judge_scope_basis(
+    return judge_scope_basis_for_lane(
+        lane=lane,
         decision_effect=row.decision_effect,
         reason_id=row.reason_id,
         side=evidence.side,
@@ -655,6 +715,7 @@ def evaluate_obligation_scope(
     registry = production_guard_registry() if registry is None else registry
     if type(registry) is not SealedGuardRegistry:
         raise TypeError("scope evaluation needs a SealedGuardRegistry")
+    lane = Lane(lane)
     unique: list = []
     seen_kinds = set()
     for item in evidence:
@@ -671,7 +732,7 @@ def evaluate_obligation_scope(
         scope = CauseScope(
             cause_id=row.cause_id,
             guards_declared=registry.guards_for(row.reason_id) is not None,
-            bases=tuple(_judge(row, item, registry) for item in scoped),
+            bases=tuple(_judge(row, item, registry, lane) for item in scoped),
         )
         seen = by_cause.setdefault(row.cause_id, scope)
         if seen != scope:
@@ -679,7 +740,7 @@ def evaluate_obligation_scope(
             # judged differently means a mapping read something else (fail loudly)
             raise ValueError(f"rows of cause {row.cause_id} were judged differently")
     return ObligationScopeRecord(
-        lane=Lane(lane),
+        lane=lane,
         result_occurrence_id=result_occurrence_id,
         lifecycle_projection_digest=lifecycle_projection_digest,
         guard_registry_digest=registry.digest,
@@ -714,6 +775,7 @@ __all__ = [
     "production_guard_registry",
     "declaration_fact_targets",
     "judge_scope_basis",
+    "judge_scope_basis_for_lane",
     "production_reason_ids",
     "rows_digest",
     "scope_basis_blocks",
