@@ -15,7 +15,9 @@ removed from the lane's projection, no declaration).
 """
 from __future__ import annotations
 
+import collections
 import json
+import types
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -458,14 +460,39 @@ def test_the_spared_tracking_table_names_every_spared_not_eq(trees, tmp_path):
         assert all(item.endswith(":DISJOINT") for item in row["spared_causes"].split(";"))
         assert row["record_registry"] == registry.digest[:16]
         assert row["baseline_conditional"] in ("NONE", "UNKNOWN")
+        assert row["change"] == {"NONE": ce.SPARED_CHANGE_NO_BASELINE_CONDITIONAL,
+                                 "UNKNOWN": ce.SPARED_CHANGE_NEW}[row["baseline_conditional"]]
         assert row["input_origin"] == "smt_witness"
         assert row["relies_on"] and row["input_validity"].count("/") == 1
     # the aggregates over the same pairs
     assert sum(spared["input_validity"].values()) == spared["pairs"]
     assert 0 <= spared["relies_on_type_hypothesis"] <= spared["pairs"]
+    # new and existing NOT_EQ are split, never summed: the classes partition the spared pairs
+    split = ce.build_report(*trees)["spared_against_baseline"]
+    assert sum(value["pairs"] for value in split.values()) == spared["pairs"]
+    for change, value in split.items():
+        assert value["pairs"] == sum(1 for row in body if row["change"] == change)
+        assert value["per_reason"] == dict(collections.Counter(
+            reason for row in body if row["change"] == change for reason in row["spared_reasons"].split(";")))
     out = tmp_path / "s.tsv"
     assert ce.main(["--baseline", str(trees[0]), "--treatment", str(trees[1]), "--spared", str(out)]) == ce.EXIT_OK
     assert out.read_text().splitlines() == rows
+
+
+@pytest.mark.parametrize(("before", "change"), [
+    ("absent", "baseline_missing"),
+    (None, "new_no_baseline_conditional"),
+    ("UNKNOWN", "new"),
+    ("NOT_EQ", "existing"),
+    ("EQUIVALENT", "from_EQUIVALENT"),
+])
+def test_a_spared_not_eq_is_named_new_only_against_a_baseline_unknown(before, change):
+    """``--spared``'s ``change``: only a baseline conditional UNKNOWN is a new NOT_EQ; one that
+    was NOT_EQ already is ``existing``, and no baseline verdict is not counted as a transition."""
+    key = ("s", "f", "L", "R")
+    facts = {} if before == "absent" else {key: types.SimpleNamespace(conditional=before)}
+    assert ce.spared_change(key, types.SimpleNamespace(facts=facts)) == change
+    assert ce.spared_change(key, None) == ""
 
 
 def test_a_tree_written_before_e4_is_read_from_its_records_alone(tmp_path):

@@ -58,7 +58,7 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from scripts.function_tracer_pcode.reporting.pair_outcomes import (
     HALVES,
@@ -1408,6 +1408,7 @@ def build_report_from_trees(baseline: Tree, treatment: Tree, allowed: Sequence[s
         "observation": observation(treatment),
         "input_validity": input_validity(treatment),
         "blocked": blocked(treatment),
+        "spared_against_baseline": spared_against_baseline(baseline, treatment),
         "funnel": funnel(treatment),
         "cost": cost(baseline, treatment),
     }
@@ -1463,7 +1464,7 @@ def pair_rows(baseline: Tree, treatment: Tree) -> List[str]:
 
 #: The columns of the spared tracking table (Issue #325 AC15, E4 PR-B).
 SPARED_TSV_COLUMNS = (
-    "sample", "function", "left", "right", "label", "ground_truth", "baseline_conditional",
+    "sample", "function", "left", "right", "label", "ground_truth", "baseline_conditional", "change",
     "spared_reasons", "spared_causes", "guards", "record_registry", "relies_on", "annotations",
     "residual_assumptions", "input_origin", "input_values", "input_validity", "observation",
     "observed_values", "terminations", "first_difference_bit", "value_class",
@@ -1493,6 +1494,61 @@ def _observation_summary(observation: Mapping[str, Any]) -> str:
     return " ".join(parts)
 
 
+#: How a spared conditional NOT_EQ relates to the baseline's conditional column
+#: (``--spared``'s ``change`` and the report's ``spared_against_baseline``).
+SPARED_CHANGE_NEW = "new"                          # baseline conditional UNKNOWN
+SPARED_CHANGE_EXISTING = "existing"                # baseline conditional NOT_EQ already
+SPARED_CHANGE_NO_BASELINE_CONDITIONAL = "new_no_baseline_conditional"  # baseline pair without one
+SPARED_CHANGE_BASELINE_MISSING = "baseline_missing"                    # the pair is not in the baseline
+
+
+def spared_change(key: Tuple[str, ...], baseline: Optional[Tree]) -> str:
+    """The ``change`` of one spared treatment conditional NOT_EQ against the baseline
+    (``""`` without a baseline).  Only ``new`` is a transition a declaration can explain:
+    ``existing`` was NOT_EQ before, and the other classes have no baseline verdict to move."""
+    if baseline is None:
+        return ""
+    before = baseline.facts.get(key)
+    if before is None:
+        return SPARED_CHANGE_BASELINE_MISSING
+    if not before.conditional:
+        return SPARED_CHANGE_NO_BASELINE_CONDITIONAL
+    if before.conditional == OUTCOME_NOT_EQ:
+        return SPARED_CHANGE_EXISTING
+    if before.conditional == OUTCOME_UNKNOWN:
+        return SPARED_CHANGE_NEW
+    return f"from_{before.conditional}"
+
+
+def _spared_facts(tree: Tree, registry: Any) -> Iterator[Tuple[Tuple[str, ...], PairFacts, "ScopeReading"]]:
+    """Every treatment conditional NOT_EQ whose concrete evidence some active row spared and none blocked."""
+    for key in sorted(tree.facts):
+        f = tree.facts[key]
+        if not f.concrete_decisive or f.conditional != OUTCOME_NOT_EQ:
+            continue
+        reading = scope_reading(f, registry)
+        if reading.status != "read" or not reading.spared or reading.blocking:
+            continue
+        yield key, f, reading
+
+
+def spared_against_baseline(baseline: Tree, treatment: Tree) -> Dict[str, Any]:
+    """The spared conditional NOT_EQ split by ``spared_change`` (Issue #325 AC15): pairs,
+    function pairs and the pairs per spared reason, so new and existing NOT_EQ are not summed."""
+    registry = production_guard_registry()
+    classes: Dict[str, List[PairFacts]] = {}
+    reasons: Dict[str, Counter] = {}
+    for key, f, reading in _spared_facts(treatment, registry):
+        change = spared_change(key, baseline)
+        classes.setdefault(change, []).append(f)
+        for reason in sorted({reason for reason, _cause in reading.spared}):
+            reasons.setdefault(change, Counter())[reason] += 1
+    return {
+        change: {**_pairs_and_functions(facts), "per_reason": dict(reasons[change].most_common())}
+        for change, facts in sorted(classes.items())
+    }
+
+
 def spared_rows(tree: Tree, baseline: Optional[Tree] = None) -> List[str]:
     """One TSV row per conditional NOT_EQ that a declared row did not block (Issue #325 AC15).
 
@@ -1507,13 +1563,7 @@ def spared_rows(tree: Tree, baseline: Optional[Tree] = None) -> List[str]:
     """
     registry = production_guard_registry()
     rows = ["\t".join(SPARED_TSV_COLUMNS)]
-    for key in sorted(tree.facts):
-        f = tree.facts[key]
-        if not f.concrete_decisive or f.conditional != OUTCOME_NOT_EQ:
-            continue
-        reading = scope_reading(f, registry)
-        if reading.status != "read" or not reading.spared or reading.blocking:
-            continue
+    for key, f, reading in _spared_facts(tree, registry):
         core = f.evidence_core
         difference = core.get("difference") or {}
         validity = core.get("input_validity") or {}
@@ -1527,6 +1577,7 @@ def spared_rows(tree: Tree, baseline: Optional[Tree] = None) -> List[str]:
         rows.append("\t".join((
             *key, f.label, f.ground_truth or "",
             "" if baseline is None else ("MISSING" if before is None else (before.conditional or "NONE")),
+            spared_change(key, baseline),
             _join(reasons),
             _join(f"{reason}:{cause[:16]}:DISJOINT" for reason, cause in sorted(reading.spared)),
             _join(guards),
@@ -1606,6 +1657,9 @@ def format_report(report: Mapping[str, Any]) -> str:
                  f"residual assumptions {sp['residual_assumptions']}")
     for reason, value in sp["per_reason"].items():
         lines.append(f"  {reason}: {value}")
+    for change, value in report["spared_against_baseline"].items():
+        lines.append(f"  against baseline {change}: {value['pairs']} pairs / {value['function_pairs']} "
+                     f"function pairs; {value['per_reason']}")
     lines.append(f"funnel: {report['funnel']['pairs']}")
     lines.append(f"witnesses: {report['funnel']['witnesses']}")
     c = report["cost"]

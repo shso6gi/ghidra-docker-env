@@ -499,7 +499,11 @@ authority's rule; the record, the rebuild and the conditional verdict must agree
 otherwise). `--spared` writes the tracking table of every treatment conditional `NOT_EQ` a
 declared row did not block: the spared causes and their guards, the reliance, the residual
 assumptions, the input's origin, values and validity level, the observation's elements and
-the runs. A conditional `NOT_EQ` is never counted as a `NOT_EQ`. The formal OFF / ON
+the runs, and the pair's `change` against the baseline (`new`: the baseline's conditional
+column was `UNKNOWN`; `existing`: it was `NOT_EQ` already; `new_no_baseline_conditional` /
+`baseline_missing`: no baseline verdict to move). The report's `spared_against_baseline`
+splits the spared pairs by the same `change`, so new and existing `NOT_EQ` are never summed.
+A conditional `NOT_EQ` is never counted as a `NOT_EQ`. The formal OFF / ON
 procedure is in `eval/README.md`.
 
 ### Measurement subset
