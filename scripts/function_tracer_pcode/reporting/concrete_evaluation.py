@@ -71,7 +71,7 @@ from scripts.function_tracer_pcode.reporting.pair_outcomes import (
     normalized_sha256,
 )
 
-REPORT_SCHEMA = "concrete-evaluation-report-v4"
+REPORT_SCHEMA = "concrete-evaluation-report-v5"
 RUN_MANIFEST_FILE = "run_manifest.txt"
 
 EXIT_OK = 0
@@ -177,6 +177,16 @@ class PairFacts:
     #: Issue #325: the conditional column's obligation-scope record (``None`` without one)
     scope_record: Optional[Mapping[str, Any]] = None
     ground_truth: Optional[str] = None
+    #: Issue #344: the NOT_EQ contract column and its builder's diagnostic state
+    not_eq_contract: Optional[Mapping[str, Any]] = None
+    not_eq_contract_state: Optional[Mapping[str, Any]] = None
+    not_eq_contract_seconds: Optional[float] = None
+    decision_receipt_digest: Optional[str] = None
+    #: Issue #344: the pair's own objects a contract column is joined against
+    #: (decision / conditional receipts, the main scope, the canonical bundle's
+    #: decisive receipts, the completed counterexample replays, the conditional
+    #: receipt's P-code premise)
+    contract_refs: Optional[Mapping[str, Any]] = None
 
     @property
     def function_pair(self) -> Tuple[str, str]:
@@ -323,6 +333,13 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     boundary = timings.get("boundary_seconds") if isinstance(timings, Mapping) else None
     if isinstance(boundary, Mapping):
         facts.lane_seconds = _number(boundary.get("conditional_lane"))
+        facts.not_eq_contract_seconds = _number(boundary.get("not_eq_contract"))
+    contract = payload.get("not_eq_contract")
+    facts.not_eq_contract = contract if isinstance(contract, Mapping) else None
+    contract_state = diagnostics.get("not_eq_contract")
+    facts.not_eq_contract_state = contract_state if isinstance(contract_state, Mapping) else None
+    decision = payload.get("decision_receipt")
+    facts.decision_receipt_digest = _text(decision.get("receipt_digest")) if isinstance(decision, Mapping) else None
     rows = []
     for row in payload.get("c_active_base") or ():
         if isinstance(row, Mapping):
@@ -333,7 +350,50 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     facts.active_rows = tuple(rows)
     scope = payload.get("conditional_obligation_scope")
     facts.scope_record = scope if isinstance(scope, Mapping) else None
+    facts.contract_refs = _contract_refs(payload)
     return facts
+
+
+def _contract_refs(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """The pair objects a NOT_EQ contract column is joined against (small projections)."""
+
+    def mapping(value: Any) -> Optional[Mapping[str, Any]]:
+        return value if isinstance(value, Mapping) else None
+
+    bundle = mapping(payload.get("canonical_result_finalization_bundle")) or {}
+    decisive = []
+    for item in bundle.get("decisive_proof_receipts") or ():
+        inner = mapping(mapping(item) and item.get("payload")) if mapping(item) else None
+        if inner is not None:
+            decisive.append({
+                "receipt_digest": inner.get("receipt_digest"),
+                "proof_artifact_digest": inner.get("proof_artifact_digest"),
+                "proof_kind": inner.get("proof_kind"),
+            })
+    replays = set()
+    for item in payload.get("completed_recovery_proof_evidence") or ():
+        evidence = mapping(mapping(item) and item.get("evidence")) if mapping(item) else None
+        content = mapping(evidence.get("proof_content")) if evidence else None
+        replay = mapping(content.get("counterexample_replay")) if content else None
+        if replay and replay.get("formula_digest") and replay.get("model_digest"):
+            replays.add((replay["formula_digest"], replay["model_digest"]))
+    conditional = mapping(payload.get("conditional_decision_receipt"))
+    pcode = {}
+    for premise in (conditional or {}).get("assumption_set") or ():
+        if mapping(premise) and premise.get("kind") == "CONCRETE_PCODE_SEMANTICS":
+            for name, value in premise.get("payload") or ():
+                if name in ("languages", "compiler_specs"):
+                    pcode[name] = list(value)
+    return {
+        "decision_receipt": mapping(payload.get("decision_receipt")),
+        "conditional_receipt": (
+            {key: value for key, value in conditional.items() if key != "assumption_set"} if conditional else None
+        ),
+        "main_scope": mapping(payload.get("obligation_scope")),
+        "decisive_receipts": decisive,
+        "counterexample_replays": sorted(replays),
+        "pcode_premise": pcode,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -802,8 +862,9 @@ def scope_reading(facts: PairFacts, registry: Any) -> ScopeReading:
     from scripts.function_tracer_pcode.authority.contracts import authority_digest
     from scripts.function_tracer_pcode.authority.decision.obligation_scope import (
         DecisionSide,
+        Lane,
         ScopeBasis,
-        judge_scope_basis,
+        judge_scope_basis_for_lane,
         scope_basis_blocks,
     )
     from scripts.function_tracer_pcode.core.fact_reliance import (
@@ -880,6 +941,7 @@ def scope_reading(facts: PairFacts, registry: Any) -> ScopeReading:
             for kind, side, slot in reliance["refs"]
         ]
         basis = RelianceBasis(reliance.get("basis"))
+        lane = Lane(record.get("lane"))
     except (TypeError, ValueError):
         return ScopeReading(**{**reading, "problems": tuple(sorted({*problems, "reliance_unreadable"}))}, rebuilt=False)
     if (
@@ -897,8 +959,8 @@ def scope_reading(facts: PairFacts, registry: Any) -> ScopeReading:
         rebuilt = False
     for cause_id, bases in bases_of.items():
         reason, effect = rows_by_cause[cause_id]
-        again = judge_scope_basis(
-            decision_effect=effect, reason_id=reason, side=DecisionSide.DISEQUIVALENCE,
+        again = judge_scope_basis_for_lane(
+            lane=lane, decision_effect=effect, reason_id=reason, side=DecisionSide.DISEQUIVALENCE,
             reliance_basis=basis, refs=refs, registry=registry,
         )
         if again.value != bases[index]:
@@ -1358,6 +1420,341 @@ def integrity(tree: Tree) -> Dict[str, Any]:
             "ok": not counts}
 
 
+#: The tree-level states of the NOT_EQ contract section (Issue #344).  The
+#: tree's run manifest **declares** the contract version its code writes
+#: (``runner_concrete_policy.result_contract_fields``, written before any pair
+#: runs); the state is derived from that declaration and the pairs, never from
+#: whether some pair happens to carry a column.
+CONTRACT_PRE_CONTRACT = "PRE_CONTRACT"  # no declaration and no column: a run before #344
+CONTRACT_NO_NOT_EQ = "NO_NOT_EQ"  # declared; the tree has no NOT_EQ
+CONTRACT_COMPLETE = "COMPLETE"  # declared; every NOT_EQ carries a valid, joined column
+CONTRACT_ALL_MISSING = "ALL_MISSING"  # declared; no NOT_EQ carries a column
+CONTRACT_PARTIAL_MISSING = "PARTIAL_MISSING"  # declared; some NOT_EQ carries none
+CONTRACT_MALFORMED = "MALFORMED"  # some column the strict reader refuses
+CONTRACT_INCONSISTENT = "INCONSISTENT"  # a valid column that does not join the pair's receipts / scope / evidence
+CONTRACT_UNDECLARED = "UNDECLARED_COLUMNS"  # columns in a tree that declares no contract
+CONTRACT_UNKNOWN_VERSION = "UNKNOWN_VERSION"  # a declaration this reader does not know
+
+_CONTRACT_OK_STATES = frozenset({CONTRACT_PRE_CONTRACT, CONTRACT_NO_NOT_EQ, CONTRACT_COMPLETE})
+
+
+def _declared_contract(tree: Tree) -> Tuple[Optional[str], bool]:
+    """The NOT_EQ contract version the tree's run manifest(s) declare, and whether the halves agree."""
+
+    from scripts.function_tracer_pcode.reporting.runner_concrete_policy import KEY_RESULT_CONTRACT_NOT_EQ
+
+    values = {manifest.get(KEY_RESULT_CONTRACT_NOT_EQ) for manifest in tree.manifests.values()}
+    if not values:
+        return None, True
+    if len(values) > 1:
+        return sorted(str(value) for value in values)[0], False
+    return next(iter(values)), True
+
+
+def _scope_evidence(scope: Optional[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    if not isinstance(scope, Mapping):
+        return []
+    return [item for item in scope.get("evidence") or () if isinstance(item, Mapping)]
+
+
+def _unblocked_not_eq(scope: Optional[Mapping[str, Any]]) -> List[Tuple[int, Mapping[str, Any]]]:
+    return [
+        (index, item) for index, item in enumerate(_scope_evidence(scope))
+        if item.get("side") == "DISEQUIVALENCE" and item.get("unblocked") is True
+    ]
+
+
+def _sparing_from_scope(
+    scope: Mapping[str, Any], index: int, reason_of: Mapping[str, str], registry: Any,
+) -> List[List[Any]]:
+    """The declarations that spared evidence ``index`` -- recomputed from the scope and the registry."""
+
+    sparing = set()
+    for cause in scope.get("causes") or ():
+        if not isinstance(cause, Mapping):
+            continue
+        bases = cause.get("bases") or ()
+        if index < len(bases) and bases[index] == "DISJOINT":
+            reason = reason_of.get(cause.get("cause_id"))
+            declaration = registry.declaration_for(reason) if reason else None
+            if declaration is None:
+                raise ValueError("a spared row without a guard declaration")
+            sparing.add((reason, tuple(sorted(lane.value for lane in declaration.admitted_lanes))))
+    return sorted([reason, list(lanes)] for reason, lanes in sparing)
+
+
+def contract_join_problems(f: PairFacts, column: Mapping[str, Any], registry: Any) -> List[str]:
+    """Where a (strictly valid) column fails to join the pair's own objects (Issue #344).
+
+    Every check reads an object **other than the record**: the decision receipt,
+    the conditional receipt, the obligation scopes, the canonical bundle's
+    decisive receipts, the completed counterexample replays, the E3 evidence
+    column and the guard registry.  The record's own values are only what is
+    compared, never a source (no circular check).
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import concrete_inputs
+
+    refs = f.contract_refs or {}
+    problems: List[str] = []
+    decision = refs.get("decision_receipt") or {}
+    if column.get("result_occurrence_id") != decision.get("result_occurrence_id"):
+        problems.append("join_occurrence")
+    main_scope = refs.get("main_scope")
+    conditional_scope = f.scope_record
+    conditional_receipt = refs.get("conditional_receipt") or {}
+    eq_side = any(
+        item.get("side") == "EQUIVALENCE"
+        for scope in (main_scope, conditional_scope) for item in _scope_evidence(scope)
+    )
+    reason_of = {row[1]: row[2] for row in f.active_rows}
+    registry_ok = all(
+        not isinstance(scope, Mapping) or scope.get("guard_registry_digest") == registry.digest
+        for scope in (main_scope, conditional_scope)
+    )
+    if not registry_ok:
+        problems.append("join_registry_differs")
+    records = list(column.get("records") or ())
+    lane = records[0]["lane"] if records else None
+    scope = main_scope if lane == "UNCONDITIONAL" else conditional_scope
+    if lane == "UNCONDITIONAL" and f.payload_final_outcome != "NOT_EQ":
+        problems.append("join_lane_outcome")
+    if lane == "CONDITIONAL" and (f.payload_final_outcome == "NOT_EQ" or f.payload_conditional != "NOT_EQ"):
+        problems.append("join_lane_outcome")
+    if not isinstance(scope, Mapping):
+        return problems + ["join_scope_missing"]
+    receipt = decision if lane == "UNCONDITIONAL" else conditional_receipt
+    if scope.get("lifecycle_projection_digest") != receipt.get("lifecycle_projection_digest"):
+        problems.append("join_scope_receipt")
+    if lane == "CONDITIONAL":
+        if conditional_receipt.get("conditional_outcome") != "NOT_EQ":
+            problems.append("join_conditional_receipt_outcome")
+        if conditional_receipt.get("unconditional_receipt_digest") != decision.get("receipt_digest"):
+            problems.append("join_conditional_receipt_unconditional")
+        if scope.get("bound_to_receipt") is not True:
+            problems.append("join_scope_unbound")
+    unblocked = _unblocked_not_eq(scope)
+    if sorted(item.get("evidence_id") or "" for _i, item in unblocked) != sorted(
+        record["binding"]["evidence_receipt_digest"] for record in records
+    ):
+        problems.append("join_evidence_set")
+    index_of = {item.get("evidence_id"): (index, item) for index, item in unblocked}
+    decisive = {
+        item.get("receipt_digest"): item for item in refs.get("decisive_receipts") or () if isinstance(item, Mapping)
+    }
+    replays = {tuple(pair) for pair in refs.get("counterexample_replays") or ()}
+    for record in records:
+        binding = record["binding"]
+        inputs = record["inputs"]
+        if binding["decision_receipt_digest"] != decision.get("receipt_digest"):
+            problems.append("join_decision_receipt")
+        if lane == "CONDITIONAL" and binding["conditional_receipt_digest"] != conditional_receipt.get("receipt_digest"):
+            problems.append("join_conditional_receipt")
+        if bool(inputs["eq_side_present"]) != eq_side:
+            problems.append("join_eq_side")
+        located = index_of.get(binding["evidence_receipt_digest"])
+        if located is None:
+            continue
+        index, item = located
+        if item.get("proof_kind") != inputs["proof_kind"]:
+            problems.append("join_proof_kind")
+        if inputs["family"] == "SMT_COUNTEREXAMPLE":
+            if lane == "UNCONDITIONAL":
+                receipt_row = decisive.get(binding["evidence_receipt_digest"])
+                if receipt_row is None or receipt_row.get("proof_artifact_digest") != binding["proof_artifact_digest"]:
+                    problems.append("join_decisive_receipt")
+                if binding["formula_digest"] is not None and (
+                    (binding["formula_digest"], binding["model_digest"]) not in replays
+                ):
+                    problems.append("join_counterexample_replay")
+            continue
+        evidence = f.concrete_evidence_column
+        if not isinstance(evidence, Mapping) or binding["evidence_record_digest"] != evidence.get("record_digest"):
+            problems.append("join_evidence_record")
+            continue
+        if not registry_ok:
+            continue
+        try:
+            again = concrete_inputs(
+                proof_kind=item.get("proof_kind"),
+                evidence_payload=evidence,
+                sparing_declarations=_sparing_from_scope(scope, index, reason_of, registry),
+                eq_side_present=eq_side,
+            )
+        except (KeyError, TypeError, ValueError):
+            problems.append("join_concrete_inputs_unreadable")
+            continue
+        if again != inputs:
+            problems.append("join_concrete_inputs")
+        receipt_sides = refs.get("pcode_premise") or {}
+        if receipt_sides and (
+            receipt_sides.get("languages") != [side["language_id"] for side in inputs["run_sides"]]
+            or receipt_sides.get("compiler_specs") != [side["compiler_spec_id"] for side in inputs["run_sides"]]
+        ):
+            problems.append("join_pcode_premise")
+    return sorted(set(problems))
+
+
+def not_eq_contract(tree: Tree) -> Dict[str, Any]:
+    """Issue #344 (E5): every NOT_EQ's contract record, re-read strictly, joined and summarized.
+
+    The tree's run manifest declares the contract version its code writes.  A
+    tree that declares none and carries no column is a run before #344
+    (``PRE_CONTRACT``, nothing to check); one that declares a version must give
+    every NOT_EQ (main or conditional) a column the strict reader accepts and
+    that joins the pair's receipts, scopes, evidence and registry
+    (``contract_join_problems``); and no other pair may carry one.
+    """
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import (
+        NOT_EQ_CONTRACT_VERSION,
+        validate_column,
+    )
+
+    declared, halves_agree = _declared_contract(tree)
+    registry = production_guard_registry()
+    problems: Counter = Counter()
+    examples: List[str] = []
+    by_lane_family: Counter = Counter()
+    levels: Counter = Counter()
+    means: Counter = Counter()
+    states: Counter = Counter()
+    m2_rows: Counter = Counter()
+    m2_binding: Counter = Counter()
+    m2_kinds: Counter = Counter()
+    hazards: Counter = Counter()
+    observation_levels: Counter = Counter()
+    manifests: Counter = Counter()
+    builder: Counter = Counter()
+    sizes: List[float] = []
+    seconds: List[float] = []
+    counts: Counter = Counter()
+
+    def bad(name: str, key: PairKey) -> None:
+        problems[name] += 1
+        if len(examples) < 20:
+            examples.append(f"{name}: {'/'.join(key)}")
+
+    if not halves_agree:
+        problems["declaration_differs_between_halves"] += 1
+    columns_present = any(f.not_eq_contract is not None or f.not_eq_contract_state is not None
+                          for f in tree.facts.values())
+    if declared is None:
+        state = CONTRACT_UNDECLARED if columns_present else CONTRACT_PRE_CONTRACT
+        if columns_present:
+            problems["columns_without_declaration"] += 1
+    elif declared != NOT_EQ_CONTRACT_VERSION:
+        state = CONTRACT_UNKNOWN_VERSION
+        problems["unknown_declared_version"] += 1
+    else:
+        state = None
+    for key, f in tree.facts.items():
+        if state is not None:
+            break
+        main_not_eq = f.payload_final_outcome == "NOT_EQ"
+        conditional_not_eq = f.payload_conditional == "NOT_EQ"
+        if not f.payload_read:
+            if f.outcome == "NOT_EQ" or f.conditional == "NOT_EQ":
+                counts["not_eq"] += 1
+                counts["missing"] += 1
+                bad("not_eq_payload_unread", key)
+            continue
+        if f.not_eq_contract_state is not None:
+            builder[str(f.not_eq_contract_state.get("state"))] += 1
+            if isinstance(f.not_eq_contract_state.get("bytes"), int):
+                sizes.append(float(f.not_eq_contract_state["bytes"]))
+        if f.not_eq_contract_seconds is not None and (f.not_eq_contract is not None or f.not_eq_contract_state):
+            seconds.append(f.not_eq_contract_seconds)
+        column = f.not_eq_contract
+        if main_not_eq or conditional_not_eq:
+            counts["not_eq"] += 1
+        if column is None:
+            if main_not_eq or conditional_not_eq:
+                counts["missing"] += 1
+                bad("not_eq_without_contract", key)
+            continue
+        if not (main_not_eq or conditional_not_eq):
+            bad("contract_without_not_eq", key)
+            continue
+        try:
+            validate_column(column)
+        except (KeyError, TypeError, ValueError):
+            counts["malformed"] += 1
+            bad("contract_invalid", key)
+            continue
+        join = contract_join_problems(f, column, registry)
+        if join:
+            counts["inconsistent"] += 1
+            for name in join:
+                bad(name, key)
+        counts["complete" if not join else "joined_with_problems"] += 1
+        manifests[column["manifest"]["digest"]] += 1
+        for record in column["records"]:
+            inputs = record["inputs"]
+            family = inputs["family"]
+            lane = record["lane"]
+            by_lane_family[f"{lane}/{family}"] += 1
+            levels[f"{family}/{record['validity']['level']}"] += 1
+            for name, value in sorted(record["validity"]["means"].items()):
+                means[f"{family}/{name}={value}"] += 1
+            for item in record["conditions"]:
+                states[f"{family}/{item['condition']}={item['state']}/{item['basis']}"] += 1
+            if family == "SMT_COUNTEREXAMPLE":
+                m2 = inputs["m2"]
+                m2_binding[f"{lane}/{m2['path'] or '-'}/{m2['state']}/{m2['detail'] or '-'}"] += 1
+                for row_name, row_state in sorted((m2.get("rows") or {}).items()):
+                    m2_rows[f"{row_name}={row_state}"] += 1
+                for side, kinds in sorted((m2.get("kinds") or {}).items()):
+                    for kind, value in sorted(kinds.items()):
+                        m2_kinds[f"{side}/{kind}={value}"] += 1
+                if record["validity"]["level"] != "V0":
+                    bad("smt_not_v0", key)
+            else:
+                for name, value in sorted((record.get("hazards") or {}).items()):
+                    hazards[f"{name}={value}"] += 1
+                for side in inputs["observation"]["sides"]:
+                    for element, (value, basis) in sorted(side["elements"].items()):
+                        observation_levels[f"{side.get('value_class')}/{element}={value}/{basis}"] += 1
+    if state is None:
+        if len(manifests) > 1:
+            problems["manifest_digests_differ"] += 1
+        if counts["not_eq"] == 0:
+            state = CONTRACT_NO_NOT_EQ
+        elif counts["missing"] == counts["not_eq"]:
+            state = CONTRACT_ALL_MISSING
+        elif counts["missing"]:
+            state = CONTRACT_PARTIAL_MISSING
+        elif counts["malformed"]:
+            state = CONTRACT_MALFORMED
+        elif counts["inconsistent"] or problems:
+            state = CONTRACT_INCONSISTENT
+        else:
+            state = CONTRACT_COMPLETE
+    return {
+        "declared_version": declared,
+        "state": state,
+        "aware": state not in (CONTRACT_PRE_CONTRACT,),
+        "ok": state in _CONTRACT_OK_STATES and not problems,
+        "counts": dict(sorted(counts.items())),
+        "problems": dict(sorted(problems.items())),
+        "examples": examples,
+        "records_by_lane_family": dict(sorted(by_lane_family.items())),
+        "validity_levels": dict(sorted(levels.items())),
+        "means": dict(sorted(means.items())),
+        "condition_states": dict(sorted(states.items())),
+        "m2_binding": dict(sorted(m2_binding.items())),
+        "m2_rows": dict(sorted(m2_rows.items())),
+        "m2_kinds": dict(sorted(m2_kinds.items())),
+        "hazards": dict(sorted(hazards.items())),
+        "observation_elements": dict(sorted(observation_levels.items())),
+        "manifest_digests": dict(sorted((str(k), v) for k, v in manifests.items())),
+        "builder_states": dict(sorted(builder.items())),
+        "column_bytes": _distribution(sizes),
+        "builder_seconds": _distribution(seconds),
+        "note": ("a record, never a decision input: conditions are ESTABLISHED / UNESTABLISHED / "
+                 "UNCHECKED / NOT_APPLICABLE; counts here are not promotions (#344)"),
+    }
+
+
 def transitions(baseline: Tree, treatment: Tree) -> Dict[str, Any]:
     from scripts.function_tracer_pcode.reporting.outcome_transition import build_transition
 
@@ -1411,6 +1808,7 @@ def build_report_from_trees(baseline: Tree, treatment: Tree, allowed: Sequence[s
         "spared_against_baseline": spared_against_baseline(baseline, treatment),
         "funnel": funnel(treatment),
         "cost": cost(baseline, treatment),
+        "not_eq_contract": {"baseline": not_eq_contract(baseline), "treatment": not_eq_contract(treatment)},
     }
     return report
 
@@ -1420,6 +1818,9 @@ def report_exit_code(report: Mapping[str, Any]) -> int:
         return EXIT_NOT_COMPARABLE
     sides = ("baseline", "treatment")
     if not all(report["setting_records"][s]["ok"] and report["integrity"][s]["ok"] for s in sides):
+        return EXIT_INTEGRITY
+    contract = report.get("not_eq_contract") or {}
+    if not all((contract.get(s) or {}).get("ok", True) for s in sides):
         return EXIT_INTEGRITY
     reconstruction = report["blocked"]["reconstruction"]
     if (reconstruction.get("record_disagrees") or reconstruction.get("rebuild_disagrees")
@@ -1665,6 +2066,18 @@ def format_report(report: Mapping[str, Any]) -> str:
     c = report["cost"]
     lines.append(f"wall delta: {c['wall_seconds']['delta_treatment_minus_baseline']}")
     lines.append(f"replay seconds: {c['concrete_replay_seconds']}; timeouts {c['timeouts']}")
+    for side in ("baseline", "treatment"):
+        contract = (report.get("not_eq_contract") or {}).get(side) or {}
+        if contract.get("state") == CONTRACT_PRE_CONTRACT:
+            lines.append(f"NOT_EQ contract ({side}): none declared (a tree before #344)")
+            continue
+        lines.append(f"NOT_EQ contract ({side}): {contract.get('state')} (declared "
+                     f"{contract.get('declared_version')}) ok={contract['ok']} counts {contract.get('counts')} "
+                     f"problems {contract['problems']}; records {contract['records_by_lane_family']}; "
+                     f"builder {contract['builder_states']}")
+        lines.append(f"  V {contract['validity_levels']}; means {contract['means']}")
+        lines.append(f"  M2 binding {contract['m2_binding']}; hazards {contract['hazards']}")
+        lines.append(f"  bytes {contract['column_bytes']}; seconds {contract['builder_seconds']}")
     return "\n".join(lines) + "\n"
 
 

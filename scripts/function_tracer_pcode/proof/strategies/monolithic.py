@@ -104,6 +104,26 @@ class _TypedMonolithicCounterexampleEvidence:
         ):
             raise ValueError("monolithic_counterexample_replay_census_mismatch")
 
+    def record_replay_m2(self, constraint_set: Any, path: Any) -> None:
+        """Issue #344 (E5): the M2 record of the fixed-model replay formula.
+
+        The committed counterexample of a monolithic NOT_EQ names this formula
+        (``legacy_replay_receipt.contract.formula_digest``, checked above to be the
+        SHA-256 of ``replay_formula``), so the M2 record is taken on it: the model
+        satisfied this formula, UB constraints included.  A record only.
+        """
+
+        from scripts.function_tracer_pcode.authority.lifecycle.production_signals import (
+            record_smt_ub_constraint_binding,
+        )
+
+        record_smt_ub_constraint_binding(
+            constraint_set,
+            formula_text=self.replay_formula,
+            formula_digest=self.legacy_replay_receipt.contract.formula_digest,
+            path=path,
+        )
+
 
 from scripts.function_tracer_pcode.proof.strategies.monolithic_regions import RegionExecutionMixin
 from scripts.function_tracer_pcode.proof.strategies.monolithic_return_width import ReturnWidthObservationMixin
@@ -547,8 +567,35 @@ class MonolithicStrategy(RegionExecutionMixin, ReturnWidthObservationMixin, Coun
                     if parallel_result.is_equivalent is False
                     else None
                 )
+                if parallel_result.is_equivalent is False:
+                    # Issue #344 (E5): the M2 record of the SAT legacy query
+                    from scripts.function_tracer_pcode.authority.lifecycle.production_signals import (
+                        record_smt_ub_constraint_binding,
+                    )
+                    from scripts.function_tracer_pcode.proof.ub.binding import SmtQueryPath
+
+                    record_smt_ub_constraint_binding(
+                        getattr(result, "ub_constraint_set", None),
+                        formula_text=smt_formula,
+                        formula_digest=hashlib.sha256(smt_formula.encode("utf-8")).hexdigest(),
+                        path=SmtQueryPath.MONOLITHIC_QUERY,
+                    )
             else:
                 smt_formula = region_execution.last_formula
+                # Issue #344 (E5): the M2 record of every SAT region query
+                from scripts.function_tracer_pcode.authority.lifecycle.production_signals import (
+                    record_smt_ub_constraint_binding,
+                )
+                from scripts.function_tracer_pcode.proof.ub.binding import SmtQueryPath
+
+                for record in region_execution.query_records:
+                    if getattr(record, "disposition", None) == "sat" and getattr(record, "formula_text", ""):
+                        record_smt_ub_constraint_binding(
+                            region_execution.ub_constraint_set,
+                            formula_text=record.formula_text,
+                            formula_digest=record.formula_digest,
+                            path=SmtQueryPath.MONOLITHIC_REGION_QUERY,
+                        )
                 return_var1 = "return_1"
                 return_var2 = "return_2"
                 constrained_fragments = []
@@ -668,6 +715,11 @@ class MonolithicStrategy(RegionExecutionMixin, ReturnWidthObservationMixin, Coun
                             ),
                         )
                     )
+                    from scripts.function_tracer_pcode.proof.ub.binding import SmtQueryPath
+
+                    typed_counterexample_evidence.record_replay_m2(
+                        region_execution.ub_constraint_set, SmtQueryPath.MONOLITHIC_REGION_REPLAY,
+                    )
                 elif region_execution is None and counterexample_raw is not None:
                     try:
                         typed_census = reconstruct_fallback_census(frozen_surface)
@@ -747,6 +799,12 @@ class MonolithicStrategy(RegionExecutionMixin, ReturnWidthObservationMixin, Coun
                                 "legacy",
                                 len(model_assertions),
                             )
+                        )
+                        from scripts.function_tracer_pcode.proof.ub.binding import SmtQueryPath
+
+                        typed_counterexample_evidence.record_replay_m2(
+                            getattr(replay_result, "ub_constraint_set", None),
+                            SmtQueryPath.MONOLITHIC_REPLAY,
                         )
                     except (
                         RuntimeError, ValueError, TypeError, KeyError, AttributeError

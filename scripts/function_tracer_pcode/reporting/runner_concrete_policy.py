@@ -25,6 +25,12 @@ runner（Eq / Neq の matrix、固定 subset）が pair へ渡す具体実行の
 記録（`manifest_fields`）: run manifest / subset manifest へ書く key の唯一の一覧。
 `concrete_stages` と `concrete_budget` は解析の設定の identity（`execution_receipt` の
 analysis config v6）にも入る。
+
+結果の契約の宣言（`result_contract_fields`、Issue #344）: この code が NOT_EQ に書く契約記録の版を、
+pair を始める **前に** run manifest へ書く（``result_contract_not_eq``）。評価レポートは、結果の中身
+（列の有無）からではなくこの宣言から「契約を持つべき run か」を決める。列が全件欠けた新しい run を、
+契約の無い古い run と取り違えないため。解析の設定の identity には入らない（記録の版であって、計算の
+設定ではない）。
 """
 
 from __future__ import annotations
@@ -71,12 +77,24 @@ MANIFEST_KEYS: Tuple[str, ...] = (
     KEY_BUDGET,
     KEY_INACTIVE_REASON,
 )
+#: 結果の契約の宣言の key（run manifest。`MANIFEST_KEYS` = 設定とは別）
+KEY_RESULT_CONTRACT_NOT_EQ = "result_contract_not_eq"
+RESULT_CONTRACT_KEYS: Tuple[str, ...] = (KEY_RESULT_CONTRACT_NOT_EQ,)
+
 #: 有効な段があるときの ``concrete_inactive_reason``
 ACTIVE = "active"
 
 #: 段ごとの CLI の flag（有効なとき / 無効のとき）。段を足すときはここにも足す。
 _WITNESS_REPLAY_BUDGET_FLAG = "--concrete-replay-budget"
 _WITNESS_REPLAY_OFF_FLAG = "--no-concrete-replay"
+
+
+def result_contract_fields() -> Dict[str, str]:
+    """この code が結果に書く契約の版（Issue #344: NOT_EQ の契約記録）。"""
+
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import NOT_EQ_CONTRACT_VERSION
+
+    return {KEY_RESULT_CONTRACT_NOT_EQ: NOT_EQ_CONTRACT_VERSION}
 
 
 class ConcretePolicyError(ValueError):
@@ -195,7 +213,8 @@ def _build_parser() -> argparse.ArgumentParser:
     resolve = commands.add_parser(
         "resolve",
         help="validate the concrete settings and print the effective values as key=value "
-             "lines, then the CLI arguments as cli_arg=... lines",
+             "lines, the result contracts this code writes, then the CLI arguments as "
+             "cli_arg=... lines",
     )
     resolve.add_argument("--stages", default="", help=f"raw {STAGES_VARIABLE} ('' = unset)")
     resolve.add_argument("--budget", default="", help=f"raw {BUDGET_VARIABLE} ('' = unset)")
@@ -220,6 +239,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if warning:
         print(warning, file=sys.stderr)
     for key, value in policy.manifest_fields().items():
+        print(f"{key}={value}")
+    for key, value in result_contract_fields().items():
         print(f"{key}={value}")
     for value in policy.cli_args():
         print(f"cli_arg={value}")

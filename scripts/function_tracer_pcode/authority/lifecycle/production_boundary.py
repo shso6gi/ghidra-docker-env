@@ -294,6 +294,29 @@ def _attach_concrete_producer(result: Any, holder: Mapping[str, Any]) -> None:
     result.diagnostics = current
 
 
+def _attach_not_eq_contract(result: Any, *, candidate: Any, projection: Any, session: Any) -> None:
+    """Issue #344 (E5): build and attach the NOT_EQ contract column (a record only).
+
+    The builder contains its own failures (typed); the decision, the conditional
+    column, the causes and the receipts are already final and are not touched.
+    The builder's state is a diagnostic.
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract_producer import (
+        build_not_eq_contract,
+    )
+
+    column, state = build_not_eq_contract(
+        result, candidate=candidate, projection=projection, session=session,
+    )
+    if column is not None:
+        result.not_eq_contract = column
+    if state.get("state") != "not_not_eq":
+        current = dict(getattr(result, "diagnostics", None) or {})
+        current["not_eq_contract"] = dict(state)
+        result.diagnostics = current
+
+
 def _run_conditional_lane(
     checker: Any, result: Any, *, projection: Any, session: Any = None,
     concrete_record: Any = None, sealed_stream: Any = None,
@@ -772,6 +795,24 @@ def run_check_from_binaries_with_v2_pilot(
                     boundary_seconds["conditional_lane"],
                     {"kind": "boundary"},
                 )
+                # Issue #344 (E5): the NOT_EQ contract record of every NOT_EQ (main or
+                # conditional).  Written after both columns are final; never a decision input.
+                not_eq_contract_started = time.monotonic()
+                journal_stage_start("not_eq_contract", {"kind": "boundary"})
+                _attach_not_eq_contract(
+                    result,
+                    candidate=evidence.pilot_result.candidate,
+                    projection=evidence.pilot_result.reduction.projection,
+                    session=session,
+                )
+                boundary_seconds["not_eq_contract"] = (
+                    time.monotonic() - not_eq_contract_started
+                )
+                journal_stage_end(
+                    "not_eq_contract",
+                    boundary_seconds["not_eq_contract"],
+                    {"kind": "boundary"},
+                )
                 # The CLI owns the final serialized payload (including binary
                 # content identities and timing).  Preserve exact issuer-owned
                 # objects here and seal the bundle only after that payload is
@@ -791,6 +832,8 @@ def run_check_from_binaries_with_v2_pilot(
             - boundary_seconds["authority_finalize"]
             - boundary_seconds["conditional_lane"],
         )
+        # Issue #344: ``not_eq_contract`` (the contract record) is a part of
+        # ``finish_other``, reported apart; the existing split is unchanged.
         _attach_boundary_seconds(result, boundary_seconds)
         return result
     finally:

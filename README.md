@@ -506,6 +506,24 @@ splits the spared pairs by the same `change`, so new and existing `NOT_EQ` are n
 A conditional `NOT_EQ` is never counted as a `NOT_EQ`. The formal OFF / ON
 procedure is in `eval/README.md`.
 
+Every `NOT_EQ` (main or conditional, SMT or concrete) carries a `not_eq_contract` column
+(Issue #344, `authority/decision/not_eq_contract.py`): the research premise manifest, and
+per NOT_EQ evidence the contract version, the input-validity level V0..V2 with the state of
+the means M1..M4 (an SMT counterexample's M2 is the UB constraints bound to its formula and
+never reaches V1), the observation elements, the reliance and the declarations that spared
+the evidence, the residual assumptions, the open-hazard table, and each contract condition as
+`ESTABLISHED` / `UNESTABLISHED` / `UNCHECKED` / `NOT_APPLICABLE` with its basis. It is a
+record written after the decision, never a decision input and never a promotion. The runner
+declares the contract version its code writes in the run manifest before any pair runs
+(`result_contract_not_eq`), and the report (schema v5) takes the section's state from that
+declaration, not from whether some pair carries a column: `PRE_CONTRACT` (no declaration, no
+column), `NO_NOT_EQ`, `COMPLETE`, or a failure (`ALL_MISSING`, `PARTIAL_MISSING`,
+`MALFORMED`, `INCONSISTENT`, `UNDECLARED_COLUMNS`, `UNKNOWN_VERSION`; exit 5). It re-reads
+every column with the strict reader and joins each record to the pair's own objects -- the
+decision and conditional receipts, the obligation scopes, the decisive receipts, the completed
+counterexample replays, the evidence column and the guard registry -- recomputing the sparing
+declarations and the EQ side instead of reading them from the record.
+
 ### Measurement subset
 
 `scripts/function_tracer_pcode/reporting/eqbench_subset.json` fixes a small
