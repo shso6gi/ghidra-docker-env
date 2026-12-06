@@ -160,8 +160,11 @@ class PairFacts:
     status_receipt_premise_kinds: Tuple[str, ...] = ()
     result_occurrence_id: Optional[str] = None
     setting: Optional[Mapping[str, Any]] = None
-    #: Issue #348: the execution binding column (what the pair actually ran under)
+    #: Issue #348: the execution binding column (what the pair actually ran under), and
+    #: whether the result names the column at all (a child's result always does, ``null``
+    #: included; the supervisor's own TIMEOUT / ERROR result has no child output)
     binding: Optional[Mapping[str, Any]] = None
+    binding_named: bool = False
     lane: Optional[str] = None
     lane_skipped: Optional[str] = None
     lane_external_proof_kind: Optional[str] = None
@@ -315,6 +318,7 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     facts.setting = setting if isinstance(setting, Mapping) else None
     binding = payload.get("concrete_execution_binding")
     facts.binding = binding if isinstance(binding, Mapping) else None
+    facts.binding_named = "concrete_execution_binding" in payload
     producer = diagnostics.get("concrete_producer")
     if isinstance(producer, Mapping):
         facts.producer = producer
@@ -682,9 +686,11 @@ def setting_check(tree: Tree) -> Dict[str, Any]:
         # Issue #348: the binding a v7 run launched the pair with, against the column
         if id(run_manifest) not in expected_bindings:
             expected_bindings[id(run_manifest)] = expected_binding_digest(run_manifest)
-        state = binding_state(facts.binding, expected_bindings[id(run_manifest)])
+        state = binding_state(
+            facts.binding, expected_bindings[id(run_manifest)], named=facts.binding_named,
+        )
         bindings[state] += 1
-        if state not in (BINDING_BOUND, BINDING_NOT_APPLICABLE) and len(binding_examples) < 10:
+        if state not in BINDING_OK_STATES and len(binding_examples) < 10:
             binding_examples.append(f"{state}: {'/'.join(key)}")
         if facts.setting is None:
             counts["record_missing"] += 1
@@ -723,17 +729,21 @@ def setting_check(tree: Tree) -> Dict[str, Any]:
         "execution_binding_examples": binding_examples,
         "ok": counts["disagrees"] == 0 and counts["record_missing"] == 0
         and counts["manifest_unrecorded"] == 0 and not inconsistencies
-        and set(bindings) <= {BINDING_BOUND, BINDING_NOT_APPLICABLE},
+        and set(bindings) <= BINDING_OK_STATES,
     }
 
 
 #: Issue #348: the execution binding of a result against its run (``setting_check``)
 BINDING_BOUND = "bound"  # the column is BOUND to the binding the v7 run launched it with
 BINDING_NOT_APPLICABLE = "not_applicable"  # a run before v7 (no binding)
+#: the supervisor's own terminal result (a deadline TIMEOUT, a durable ERROR): no child output,
+#: and the child checks its binding before any analysis, so no unbound analysis is in it
+BINDING_SUPERVISOR_TERMINAL = "supervisor_terminal"
 BINDING_MISSING = "missing"  # a v7 run's result without the column
 BINDING_INVALID = "invalid"  # the column does not validate
 BINDING_UNBOUND = "unbound"  # the column says the child was not given the binding
 BINDING_OTHER = "other_binding"  # the column names another binding than the run's
+BINDING_OK_STATES = frozenset({BINDING_BOUND, BINDING_NOT_APPLICABLE, BINDING_SUPERVISOR_TERMINAL})
 
 
 def expected_binding_digest(run_manifest: Mapping[str, str]) -> Optional[str]:
@@ -750,8 +760,11 @@ def expected_binding_digest(run_manifest: Mapping[str, str]) -> Optional[str]:
     return concrete_execution_binding_digest(config)
 
 
-def binding_state(column: Optional[Mapping[str, Any]], expected: Optional[str]) -> str:
-    """One result's binding against its run (a run before v7 is ``not_applicable``)."""
+def binding_state(
+    column: Optional[Mapping[str, Any]], expected: Optional[str], *, named: bool = True,
+) -> str:
+    """One result's binding against its run (a run before v7 is ``not_applicable``; a result
+    that does not name the column at all is the supervisor's own terminal result)."""
     from scripts.function_tracer_pcode.authority.decision.execution_binding import (
         STATE_BOUND,
         BindingRefused,
@@ -761,7 +774,7 @@ def binding_state(column: Optional[Mapping[str, Any]], expected: Optional[str]) 
     if expected is None:
         return BINDING_NOT_APPLICABLE
     if column is None:
-        return BINDING_MISSING
+        return BINDING_MISSING if named else BINDING_SUPERVISOR_TERMINAL
     try:
         record = validate_binding_record(column)
     except BindingRefused:
