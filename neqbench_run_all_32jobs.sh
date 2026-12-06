@@ -295,7 +295,7 @@ callee_unbound_reuse_shadow=$FT_CALLEE_UNBOUND_REUSE_SHADOW
 skip_completed_results=$SKIP_COMPLETED_RESULTS
 error_only_rerun=$ERROR_ONLY_RERUN
 debug=$EQBENCH_DEBUG
-analysis_config_schema=eqbench-analysis-config-v6
+analysis_config_schema=eqbench-analysis-config-v7
 matrix_publication_schema=eqbench-matrix-publication-manifest-v4
 identical_fast_path=$EQBENCH_IDENTICAL_FAST_PATH
 max_samples=$NEQ_MAX_SAMPLES
@@ -325,12 +325,17 @@ runtime_run_id=$RUNTIME_RUN_ID
 $EXECUTION_ENVIRONMENT_LINES
 EOF
 CONFIG_DIGEST="$("$PYTHON_BIN" -m scripts.function_tracer_pcode.reporting.execution_receipt --run-manifest "$RUN_MANIFEST_HEAD" --print-analysis-config-digest)"
-if [[ "$NEQ_RUN_SCOPE" == FULL_NEQ ]]; then
-    { cat "$RUN_MANIFEST_HEAD"; printf 'analysis_config_digest=%s\n' "$CONFIG_DIGEST"; } \
-        > "$RUN_TMP/run_manifest.candidate.txt"
-    validation_admit_full_scope_output "$PYTHON_BIN" "$OUTPUT_BASE_DIR" \
-        "$RUN_TMP/run_manifest.candidate.txt" || exit 1
-fi
+# Issue #348: the execution environment digest (appended to the head) and the binding the
+# children get, checked against the v7 config
+validation_bind_concrete_identity "$PYTHON_BIN" "$RUN_MANIFEST_HEAD" || exit 1
+# Issue #160 / #348: FULL scope, and a v7 run that must resume only its own identity
+# (promotion on, a non-production mode, a rerun manifest), are admitted before writing
+{ cat "$RUN_MANIFEST_HEAD"; printf 'analysis_config_digest=%s\n' "$CONFIG_DIGEST"; } \
+    > "$RUN_TMP/run_manifest.candidate.txt"
+rerun_manifest_given=0
+[[ -n "$NEQ_RERUN_MANIFEST" ]] && rerun_manifest_given=1
+validation_admit_full_scope_output "$PYTHON_BIN" "$OUTPUT_BASE_DIR" \
+    "$RUN_TMP/run_manifest.candidate.txt" "$rerun_manifest_given" || exit 1
 mkdir -p "$OUTPUT_BASE_DIR"
 cp "$CENSUS" "$OUTPUT_BASE_DIR/neq_source_pairs.tsv"
 cp "$PREFILTER_SOURCE_CENSUS_FILE" "$OUTPUT_BASE_DIR/prefilter_source_paths.txt"
@@ -530,7 +535,8 @@ pair_status_is_skippable_for_run_mode() {
         --resume-skip-mode "$mode" 2>/dev/null)"; then
         [[ "$decision" == SKIP ]] && return 0
     fi
-    if [[ "$ERROR_ONLY_RERUN" == 1 ]] \
+    # Issue #348: a v7 run reuses only a signed status of the exact target (above)
+    if [[ "$ERROR_ONLY_RERUN" == 1 && "$SUMMARY_REUSE_PERMITTED" == 1 ]] \
         && [[ "$("$PYTHON_BIN" -m scripts.function_tracer_pcode.authority.decision.pair_status_authority \
             --legacy-pair-target-match "$status" --expected-pair-target "$target" \
             2>/dev/null)" == MATCH ]] \
@@ -881,7 +887,9 @@ while IFS="$(printf '\t')" read -r sample new_source old_source; do
         function_position=$((function_position + 1))
         TOTAL_FUNCTIONS=$((TOTAL_FUNCTIONS + 1))
         function_dir="$OUTPUT_SAMPLE/$function"; mkdir -p "$function_dir"; total="$(rerun_pair_count "$sample" "$function")"; count=0
-        if [[ ("$SUMMARY_SHORTCUT_AUTHORIZED" == 1 || "$ERROR_ONLY_RERUN" == 1) ]] \
+        # Issue #348: no summary-based reuse in a v7 run (SUMMARY_REUSE_PERMITTED=0)
+        if [[ "$SUMMARY_REUSE_PERMITTED" == 1 ]] \
+            && [[ ("$SUMMARY_SHORTCUT_AUTHORIZED" == 1 || "$ERROR_ONLY_RERUN" == 1) ]] \
             && [[ "$SKIP_COMPLETED_RESULTS" != 0 || "$ERROR_ONLY_RERUN" != 0 ]] \
             && function_summary_all_pairs_reusable "$function_dir" "$total"; then
             while IFS= read -r status_file; do
@@ -898,7 +906,8 @@ while IFS="$(printf '\t')" read -r sample new_source old_source; do
         fi
         SUMMARY_ERROR_PAIRS_READY=0
         SUMMARY_ERROR_PAIRS=()
-        if [[ "$ERROR_ONLY_RERUN" == 1 ]] && ! load_error_only_summary_pairs "$function_dir"; then
+        if [[ "$ERROR_ONLY_RERUN" == 1 && "$SUMMARY_REUSE_PERMITTED" == 1 ]] \
+            && ! load_error_only_summary_pairs "$function_dir"; then
             RUN_PAIR_FAILURES=$((RUN_PAIR_FAILURES + 1))
             continue
         fi
@@ -936,7 +945,7 @@ while IFS="$(printf '\t')" read -r sample new_source old_source; do
             fi
             target="$RUN_TMP/$TOTAL_PAIR_JOBS.target.json"
             printf '%s\n' "$status_file" | sed "s#^$OUTPUT_BASE_DIR/##" >> "$EXPECTED_STATUS"
-            "$PYTHON_BIN" -m scripts.function_tracer_pcode.reporting.execution_identity --repo-root "$SCRIPT_DIR" --build-pair-target --sample-identity "$sample" --output-sample-relative-path "$sample" --function-name "$function" --left-binary-id "$left_id" --right-binary-id "$right_id" --source-path "$manifest" --left-binary-path "$left" --right-binary-path "$right" --analysis-source-digest "$ANALYSIS_SOURCE_DIGEST" --analysis-config-digest "$CONFIG_DIGEST" > "$target"
+            "$PYTHON_BIN" -m scripts.function_tracer_pcode.reporting.execution_identity --repo-root "$SCRIPT_DIR" --build-pair-target --sample-identity "$sample" --output-sample-relative-path "$sample" --function-name "$function" --left-binary-id "$left_id" --right-binary-id "$right_id" --source-path "$manifest" --left-binary-path "$left" --right-binary-path "$right" --analysis-source-digest "$ANALYSIS_SOURCE_DIGEST" --analysis-config-digest "$CONFIG_DIGEST" --concrete-execution-binding-digest "$CONCRETE_EXECUTION_BINDING_DIGEST" --execution-environment-digest "$EXECUTION_ENVIRONMENT_DIGEST" > "$target"
             if (( ! summary_force_schedule )) \
                 && [[ "$SKIP_COMPLETED_RESULTS" != 0 || "$ERROR_ONLY_RERUN" != 0 ]] \
                 && pair_status_is_skippable_for_run_mode "$log" "$target"; then
@@ -999,7 +1008,7 @@ exit_status=0
 if (( RUN_PAIR_FAILURES > 0 || RUN_COMPILE_FAILURES > 0 || MISSING_BINARY_COUNT > 0 || FUNCTION_CENSUS_FAILURES > 0 || VALIDATION_BENCHMARK_GATE_FAILURES > 0 )); then
     exit_status=1
 fi
-"$PYTHON_BIN" -m scripts.function_tracer_pcode.reporting.execution_receipt --repo-root "$SCRIPT_DIR" --private-key "$PAIR_PRIVATE_KEY" --public-key "$PAIR_PUBLIC_KEY" --output "$OUTPUT_BASE_DIR/validation-execution-receipt.json" --matrix-root "$OUTPUT_BASE_DIR" --source-digest-start "$ANALYSIS_SOURCE_DIGEST" --analysis-config-digest "$CONFIG_DIGEST" --exit-status "$exit_status" -- "env" "NEQ_RUN_SCOPE=$NEQ_RUN_SCOPE" "NEQ_BUILD_POLICY=$NEQ_BUILD_POLICY" "ERROR_RERUN_MANIFEST_SHA256=$ERROR_RERUN_MANIFEST_SHA256" "ERROR_RERUN_RUN_ID=$ERROR_RERUN_RUN_ID" "SKIP_COMPLETED_RESULTS=$SKIP_COMPLETED_RESULTS" "ERROR_ONLY_RERUN=$ERROR_ONLY_RERUN" "EQBENCH_BENCHMARK_GATE=${EQBENCH_BENCHMARK_GATE:-1}" "EQBENCH_BENCHMARK_GATE_FAIL_ON_SUSPICIOUS=${EQBENCH_BENCHMARK_GATE_FAIL_ON_SUSPICIOUS:-0}" "EQBENCH_GROUND_TRUTH_FILE=${EQBENCH_GROUND_TRUTH_FILE:-}" "ANALYSIS_TIMEOUT=${ANALYSIS_TIMEOUT-}" "ANALYSIS_TIMEOUT_MARGIN=${ANALYSIS_TIMEOUT_MARGIN-}" "EQBENCH_CONCRETE_STAGES=${EQBENCH_CONCRETE_STAGES-}" "EQBENCH_CONCRETE_BUDGET=${EQBENCH_CONCRETE_BUDGET-}" "./neqbench_run_all_32jobs.sh"
+"$PYTHON_BIN" -m scripts.function_tracer_pcode.reporting.execution_receipt --repo-root "$SCRIPT_DIR" --private-key "$PAIR_PRIVATE_KEY" --public-key "$PAIR_PUBLIC_KEY" --output "$OUTPUT_BASE_DIR/validation-execution-receipt.json" --matrix-root "$OUTPUT_BASE_DIR" --source-digest-start "$ANALYSIS_SOURCE_DIGEST" --analysis-config-digest "$CONFIG_DIGEST" --exit-status "$exit_status" -- "env" "NEQ_RUN_SCOPE=$NEQ_RUN_SCOPE" "NEQ_BUILD_POLICY=$NEQ_BUILD_POLICY" "ERROR_RERUN_MANIFEST_SHA256=$ERROR_RERUN_MANIFEST_SHA256" "ERROR_RERUN_RUN_ID=$ERROR_RERUN_RUN_ID" "SKIP_COMPLETED_RESULTS=$SKIP_COMPLETED_RESULTS" "ERROR_ONLY_RERUN=$ERROR_ONLY_RERUN" "EQBENCH_BENCHMARK_GATE=${EQBENCH_BENCHMARK_GATE:-1}" "EQBENCH_BENCHMARK_GATE_FAIL_ON_SUSPICIOUS=${EQBENCH_BENCHMARK_GATE_FAIL_ON_SUSPICIOUS:-0}" "EQBENCH_GROUND_TRUTH_FILE=${EQBENCH_GROUND_TRUTH_FILE:-}" "ANALYSIS_TIMEOUT=${ANALYSIS_TIMEOUT-}" "ANALYSIS_TIMEOUT_MARGIN=${ANALYSIS_TIMEOUT_MARGIN-}" "EQBENCH_CONCRETE_STAGES=${EQBENCH_CONCRETE_STAGES-}" "EQBENCH_CONCRETE_BUDGET=${EQBENCH_CONCRETE_BUDGET-}" "EQBENCH_CONCRETE_MAIN_PROMOTION=${EQBENCH_CONCRETE_MAIN_PROMOTION-}" "./neqbench_run_all_32jobs.sh"
 # 評価計画 v2 PR-B: 正常に終えた execution の最終の記録を、その execution の記録に複製する。
 validation_execution_chain "$PYTHON_BIN" seal --root "$OUTPUT_BASE_DIR" \
     --run-id "$RUNTIME_RUN_ID" || {

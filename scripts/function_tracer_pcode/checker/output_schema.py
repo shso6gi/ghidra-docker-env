@@ -177,6 +177,17 @@ def not_eq_contract_max_bytes() -> int:
     return NOT_EQ_CONTRACT_MAX_BYTES
 
 
+def execution_binding_max_bytes() -> int:
+    """The execution binding column (Issue #348): one record, validated against its
+    bound before it is attached (``authority.decision.execution_binding``)."""
+
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        EXECUTION_BINDING_RECORD_MAX_BYTES,
+    )
+
+    return EXECUTION_BINDING_RECORD_MAX_BYTES
+
+
 def contradiction_records_max_bytes() -> int:
     """The contradiction column's byte bound (Issue #344, E5 PR-B).
 
@@ -426,6 +437,10 @@ def metadata_field_bounds(policy: JsonEncodingPolicy = RESULT_JSON_POLICY) -> Di
         "binary1_content_identity": FieldBound("binary1_content_identity", identity, "(algorithm, digest)"),
         "binary2_content_identity": FieldBound("binary2_content_identity", identity, "(algorithm, digest)"),
         "total_time": FieldBound("total_time", 24, "float"),
+        "concrete_execution_binding": FieldBound(
+            "concrete_execution_binding", execution_binding_max_bytes(),
+            "one execution binding record, never attached above its bound (Issue #348)",
+        ),
     }
     rows: Dict[str, FieldBound] = {}
     for item in RESULT_FIELDS:

@@ -374,25 +374,12 @@ def _validate_pair_status_body(body: Mapping[str, Any]) -> None:
         raise ValueError("pair-status required authority field is empty")
     if body["child_returncode"] is not None and type(body["child_returncode"]) is not int:
         raise ValueError("pair-status child return code is invalid")
-    target = body["pair_execution_target"]
-    target_fields = {
-        "schema", "authority_kind", "sample_identity",
-        "output_sample_relative_path", "function_name", "left_binary_id",
-        "right_binary_id", "source_path", "source_sha256",
-        "left_binary_path", "left_binary_sha256", "right_binary_path",
-        "right_binary_sha256", "analysis_source_digest",
-        "analysis_config_digest", "target_digest",
-    }
-    if not isinstance(target, Mapping) or set(target) != target_fields:
-        raise ValueError("pair execution target schema differs")
-    target_body = {key: target[key] for key in target if key != "target_digest"}
-    if (
-        target["schema"] != "eqbench-pair-execution-target-v1"
-        or target["authority_kind"] != "PairExecutionTargetReceipt"
-        or any(type(target[field]) is not str or not target[field] for field in target_fields)
-        or target["target_digest"] != authority_digest(target_body)
-    ):
-        raise ValueError("pair execution target authority is invalid")
+    # Issue #348: v1 and v2 targets are both readable (the single owner of the schemas)
+    from scripts.function_tracer_pcode.authority.decision.pair_target import (
+        validate_pair_execution_target,
+    )
+
+    validate_pair_execution_target(body["pair_execution_target"])
     if status in PAIR_STATUS_DURABLE_SUPERVISOR_STATES and any(
         type(body.get(field)) is not str or not body[field]
         for field in PAIR_STATUS_DURABLE_FIELDS

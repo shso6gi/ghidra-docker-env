@@ -80,12 +80,17 @@ class Envelope:
     #: その outcome を作る driver（``None`` なら ``OUTCOME_DRIVERS[outcome]``）。
     #: Issue #106 PR-106-A: ``"deadline"`` は解析の期限の限界で UNKNOWN にする。
     driver: Optional[str] = None
+    #: Issue #348: 結果に付ける execution binding の列（CLI と同じ記録。``None`` なら付けない）
+    binding: Optional[Mapping[str, Any]] = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload = {
             "step": "envelope", "outcome": self.outcome,
             "corrupt": self.corrupt, "reseal": self.reseal, "driver": self.driver,
         }
+        if self.binding is not None:
+            payload["binding"] = dict(self.binding)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -512,6 +517,8 @@ def _step_envelope(context: _ChildContext, step: Mapping[str, Any]) -> None:
         solver_results=ParallelResult(results=[]),
     )
     attach_canonical_decision(result, decision)
+    if step.get("binding") is not None:
+        result.concrete_execution_binding = step["binding"]
     payload = result.to_dict()
     payload["canonical_result_finalization_bundle"] = (
         build_canonical_result_finalization_bundle(

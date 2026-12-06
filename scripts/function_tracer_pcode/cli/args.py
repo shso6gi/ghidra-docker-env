@@ -230,6 +230,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--concrete-execution-binding",
+        default=None,
+        metavar="DIGEST",
+        help=(
+            "runner が pair の execution target に書いた具体実行の binding の digest（Issue #348 E6）。"
+            "child は自分が実際に使う段の計画・昇格の設定・判定契約から binding を作り直して照合し、"
+            "一致しなければ結果を出さずに終了する。指定しなければ照合しない（NOT_SUPPLIED と記録）"
+        ),
+    )
+    parser.add_argument(
         "--no-completed-recovery-proofs",
         action="store_true",
         help="completed recovery proof を結果へ反映しない（Phase 2 producer 検証用）",

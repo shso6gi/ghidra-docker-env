@@ -801,6 +801,8 @@ RESULT_FIELDS: Tuple[OutputField, ...] = (
     ),
     OutputField("solver_results", _A, _or_none("solver_results"), _LIMIT),
     OutputField("counterexample", _A, _attribute("counterexample"), _LIMIT),
+    # Issue #348: the execution binding (never truncated: the classifier reads it)
+    OutputField("concrete_execution_binding", _C, _attribute("concrete_execution_binding"), _INV),
     OutputField("total_time", _C, _attribute("total_time"), _INV),
     OutputField("error_message", _B, _message("error_message"), _INV),
     OutputField("failure_status", _B, _attribute("failure_status"), _INV),

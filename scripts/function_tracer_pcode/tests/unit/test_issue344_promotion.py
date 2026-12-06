@@ -156,7 +156,9 @@ def test_the_runner_refuses_on_before_any_pair(capsys):
     code = policy.main(["resolve", "--main-promotion", "on", "--analysis-timeout-enabled", "1"])
     assert code == 1
     err = capsys.readouterr().err
-    assert "refused before any pair runs" in err and "E6" in err and "E7" in err
+    # Issue #348: the setting is in the identity now, and on is still refused: the reason
+    # is the v2.3 §3.2 start conditions and the user's approval (production on is E7)
+    assert "refused before any pair runs" in err and "v2.3 §3.2" in err and "E7" in err
 
 
 def test_the_shared_runner_function_passes_the_setting():

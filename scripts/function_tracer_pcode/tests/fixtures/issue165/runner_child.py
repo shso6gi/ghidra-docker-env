@@ -34,7 +34,36 @@ SCRIPTS = {
     "invalidpair": (Checkpoint(), Exit(0)),
     "errorpair": (Checkpoint(), Envelope("ERROR"), Exit()),
     "unknownpair": (Checkpoint(), Envelope("UNKNOWN"), Exit()),
+    # Issue #348: the execution binding.  ``refusepair``'s child actually runs another
+    # setting than the runner bound (promotion on), so the production check ends it
+    # without a result; ``foreigntargetpair``'s result is bound, but its runner-built
+    # target names another binding; ``nobindingpair``'s result carries no column.
+    "refusepair": (Checkpoint(), Envelope("UNKNOWN"), Exit()),
+    "foreigntargetpair": (Checkpoint(), Envelope("UNKNOWN"), Exit()),
+    "nobindingpair": (Checkpoint(), Envelope("UNKNOWN"), Exit()),
 }
+
+
+def execution_binding_record(arguments: list[str], function: str):
+    """What the production CLI does first (Issue #348): rebuild the binding from the
+    parsed arguments and check it against the runner's expected digest (``SystemExit``
+    with ``BINDING_REFUSED_EXIT`` on a mismatch), then the column every result carries."""
+
+    from types import SimpleNamespace
+
+    from scripts.function_tracer_pcode.cli.args import build_parser
+    from scripts.function_tracer_pcode.cli.commands.equivalence import (
+        _attach_execution_binding,
+        _establish_execution_binding,
+    )
+
+    args = build_parser().parse_args(arguments[arguments.index("--equiv"):])
+    if function == "refusepair":
+        args.concrete_main_promotion = "on"
+    _establish_execution_binding(args)
+    holder = SimpleNamespace(concrete_execution_binding=None)
+    _attach_execution_binding(holder, args)
+    return holder.concrete_execution_binding
 
 
 def _value(arguments: list[str], flag: str, count: int = 1) -> list[str]:
@@ -72,11 +101,18 @@ def main(arguments: list[str]) -> int:
     if not _OCCURRENCE_NONCE:
         raise SystemExit("runner child: the runner passed no occurrence nonce")
     (function,) = _value(arguments, "-f")
+    binding = execution_binding_record(arguments, function)
+    steps = []
+    for step in SCRIPTS[function]:
+        payload = step.to_json()
+        if payload["step"] == "envelope" and function != "nobindingpair":
+            payload["binding"] = binding
+        steps.append(payload)
     spec = {
         "case_payload": execution_payload(arguments),
         "occurrence_nonce": _OCCURRENCE_NONCE,
         "records": os.environ["ISSUE165_HARNESS_RECORDS"],
-        "steps": [step.to_json() for step in SCRIPTS[function]],
+        "steps": steps,
         "faults": [],
     }
     return child_main([json.dumps(spec, sort_keys=True)])

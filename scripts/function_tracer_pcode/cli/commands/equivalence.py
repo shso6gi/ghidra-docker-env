@@ -260,6 +260,10 @@ def _emit_import_error_result(
         error_message=error_message,
         superseded_decision_receipt=superseded_decision_receipt,
     )
+    # Issue #348: an ERROR result records the setting and the binding as well (they
+    # were missing on the startup / import / output-contract ERRORs before)
+    _attach_concrete_execution_setting(result, args)
+    _attach_execution_binding(result, args)
     from scripts.function_tracer_pcode.authority.contracts import authority_digest
     from scripts.function_tracer_pcode.authority.decision.production_cutover import (
         attach_canonical_decision,
@@ -640,6 +644,119 @@ def _attach_concrete_execution_setting(result, args) -> None:
     result.diagnostics = diagnostics
 
 
+#: The failures that leave the child unable to build its execution binding
+#: (a contract or plan it cannot read).  Under the runner they end the pair
+#: without a result; outside it they are raised as they are.
+_BINDING_BUILD_FAILURES = (ImportError, OSError, ValueError, TypeError, KeyError)
+
+
+def _refuse_execution_binding(reason: str) -> None:
+    """End the child without a result (Issue #348): the supervisor sees no envelope,
+    the pair gets no signed status and is never reused.  Printed for the pair log."""
+
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        BINDING_REFUSED_EXIT,
+    )
+
+    print(f"CONCRETE_EXECUTION_BINDING_REFUSED: {reason}", file=sys.stderr, flush=True)
+    sys.exit(BINDING_REFUSED_EXIT)
+
+
+def _establish_execution_binding(args) -> None:
+    """Rebuild what this child will actually run under and compare it with the runner's
+    expected digest, before anything else runs (Issue #348, E6).
+
+    The binding is built from the options this process parsed (the effective stage
+    plan, the promotion setting) and from the decision contract it builds itself
+    (the installed Ghidra version, read without a JVM).  With an expected digest,
+    anything but an exact match ends the child without a result.  Without one (the
+    CLI run by hand) the result records ``NOT_SUPPLIED``.  The state is kept on
+    ``args`` for every result this child emits (``_attach_execution_binding``).
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.decision_contract import (
+        GHIDRA_RUNTIME_NOT_CHECKED,
+        production_decision_contract,
+    )
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        STATE_BOUND,
+        STATE_NOT_SUPPLIED,
+        build_execution_binding,
+        expected_state,
+    )
+    from scripts.function_tracer_pcode.checker.concrete_replay import concrete_stage_plan
+
+    expected = getattr(args, "concrete_execution_binding", None)
+    if not isinstance(expected, str) or not expected:
+        expected = None
+    try:
+        contract = production_decision_contract()
+        plan = concrete_stage_plan(_concrete_replay_options(args), _analysis_deadline_seconds(args))
+        promotion = getattr(args, "concrete_main_promotion", "off")
+        # the same reading as ``_concrete_replay_options`` (argparse admits only off / on)
+        promotion = promotion if promotion in ("off", "on") else "off"
+        binding = build_execution_binding(plan=plan, main_promotion=promotion, contract=contract)
+    except _BINDING_BUILD_FAILURES as exc:
+        if expected is not None:
+            _refuse_execution_binding(f"the binding cannot be built: {type(exc).__name__}: {exc}")
+        raise
+    state = expected_state(binding, contract_available=contract.available, expected=expected)
+    if state not in (STATE_BOUND, STATE_NOT_SUPPLIED):
+        _refuse_execution_binding(
+            f"{state}: expected {expected}, this child runs {binding.digest} "
+            f"(Ghidra installed {contract.component('pcode.ghidra_installed')})"
+        )
+    args._concrete_execution_binding_state = {
+        "binding": binding,
+        "state": state,
+        "expected": expected if state == STATE_BOUND else None,
+        "ghidra_installed": contract.component("pcode.ghidra_installed"),
+        "ghidra_runtime_check": GHIDRA_RUNTIME_NOT_CHECKED,
+    }
+
+
+def _check_running_ghidra(args) -> None:
+    """Once the JVM runs: its Ghidra must be the installed one the binding names.
+
+    A bound child whose JVM is another version (or unreadable) ends without a
+    result; an unbound one records the check's outcome."""
+
+    from scripts.function_tracer_pcode.authority.decision.decision_contract import (
+        GHIDRA_RUNTIME_MATCH,
+        ghidra_runtime_check,
+    )
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import STATE_BOUND
+    from scripts.function_tracer_pcode.authority.decision.research_premises import jvm_ghidra_version
+
+    context = getattr(args, "_concrete_execution_binding_state", None)
+    if not isinstance(context, dict):
+        return
+    running = jvm_ghidra_version()
+    check = ghidra_runtime_check(context["ghidra_installed"], running)
+    if context["state"] == STATE_BOUND and check != GHIDRA_RUNTIME_MATCH:
+        _refuse_execution_binding(
+            f"the running Ghidra ({running}) is not the installed one ({context['ghidra_installed']}): {check}"
+        )
+    context["ghidra_runtime_check"] = check
+
+
+def _attach_execution_binding(result, args) -> None:
+    """Put the execution binding record on ``result`` (every result the child emits)."""
+
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import binding_record
+
+    context = getattr(args, "_concrete_execution_binding_state", None)
+    if not isinstance(context, dict):
+        return
+    result.concrete_execution_binding = binding_record(
+        context["binding"],
+        state=context["state"],
+        expected=context["expected"],
+        ghidra_installed=context["ghidra_installed"],
+        ghidra_runtime_check=context["ghidra_runtime_check"],
+    )
+
+
 def run_equivalence_check(args):
     """等価性判定を実行する。
 
@@ -676,6 +793,9 @@ def run_equivalence_check(args):
     )
 
     pair_diagnostics = install_pair_diagnostics(args, context=_journal_run_context(args))
+    # Issue #348: before any work, this child checks that what it will run under is
+    # the binding the runner launched it with (no result at all otherwise).
+    _establish_execution_binding(args)
 
     def _get_bool_arg(name: str, default: bool = False) -> bool:
         value = getattr(args, name, default)
@@ -782,6 +902,7 @@ def run_equivalence_check(args):
                 else None
             ),
         )
+    _check_running_ghidra(args)
 
     type_fixer_config = TypeFixerConfig()
     pairwise_timeout = getattr(args, "pairwise_timeout", 5)
@@ -922,6 +1043,7 @@ def run_equivalence_check(args):
 
     attach_stage_timing(result, stage_clock)
     _attach_concrete_execution_setting(result, args)
+    _attach_execution_binding(result, args)
     # Issue #125 / #128: 添付順は attach_stage_timing -> attach_failure_diagnostics
     # -> attach_cause_aggregate -> to_string -> to_dict -> bundle。診断は
     # preimage を組む前に確定させる（確定後に payload を書き換えない）。

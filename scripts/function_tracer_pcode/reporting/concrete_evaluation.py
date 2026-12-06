@@ -160,6 +160,8 @@ class PairFacts:
     status_receipt_premise_kinds: Tuple[str, ...] = ()
     result_occurrence_id: Optional[str] = None
     setting: Optional[Mapping[str, Any]] = None
+    #: Issue #348: the execution binding column (what the pair actually ran under)
+    binding: Optional[Mapping[str, Any]] = None
     lane: Optional[str] = None
     lane_skipped: Optional[str] = None
     lane_external_proof_kind: Optional[str] = None
@@ -311,6 +313,8 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     diagnostics = diagnostics if isinstance(diagnostics, Mapping) else {}
     setting = diagnostics.get("concrete_execution_setting")
     facts.setting = setting if isinstance(setting, Mapping) else None
+    binding = payload.get("concrete_execution_binding")
+    facts.binding = binding if isinstance(binding, Mapping) else None
     producer = diagnostics.get("concrete_producer")
     if isinstance(producer, Mapping):
         facts.producer = producer
@@ -498,7 +502,7 @@ def compare_conditions(
 ) -> List[ConditionCheck]:
     """Every condition two trees must share to compare their concrete setting only."""
     from scripts.function_tracer_pcode.reporting.execution_receipt import (
-        ANALYSIS_CONFIG_CONCRETE_FIELDS,
+        ANALYSIS_CONFIG_CONCRETE_SETTING_FIELDS,
     )
     from scripts.function_tracer_pcode.reporting.outcome_transition import tree_completeness
 
@@ -529,7 +533,9 @@ def compare_conditions(
         if base_c is None or treat_c is None:
             add(f"{prefix}analysis_config", base_err, treat_err, unavailable=True)
         else:
-            fields = sorted((set(base_c) | set(treat_c)) - set(ANALYSIS_CONFIG_CONCRETE_FIELDS) - {"schema"})
+            fields = sorted(
+                (set(base_c) | set(treat_c)) - set(ANALYSIS_CONFIG_CONCRETE_SETTING_FIELDS) - {"schema"}
+            )
             for name in fields:
                 if base_c.get(name) != treat_c.get(name):
                     add(f"{prefix}analysis_config.{name}", base_c.get(name), treat_c.get(name))
@@ -662,13 +668,24 @@ def setting_check(tree: Tree) -> Dict[str, Any]:
     states: Counter = Counter()
     inconsistencies: Counter = Counter()
     inconsistent_examples: List[str] = []
+    bindings: Counter = Counter()
+    binding_examples: List[str] = []
+    expected_bindings: Dict[int, Optional[str]] = {}
     for key, record in tree.records.items():
         facts = tree.facts[key]
-        manifest = concrete_setting_of(tree.manifest_for(record))
+        run_manifest = tree.manifest_for(record)
+        manifest = concrete_setting_of(run_manifest)
         declared = manifest["stages"]
         if not facts.payload_read:
             counts["no_result_payload"] += 1
             continue
+        # Issue #348: the binding a v7 run launched the pair with, against the column
+        if id(run_manifest) not in expected_bindings:
+            expected_bindings[id(run_manifest)] = expected_binding_digest(run_manifest)
+        state = binding_state(facts.binding, expected_bindings[id(run_manifest)])
+        bindings[state] += 1
+        if state not in (BINDING_BOUND, BINDING_NOT_APPLICABLE) and len(binding_examples) < 10:
+            binding_examples.append(f"{state}: {'/'.join(key)}")
         if facts.setting is None:
             counts["record_missing"] += 1
             continue
@@ -702,9 +719,56 @@ def setting_check(tree: Tree) -> Dict[str, Any]:
         "concrete_record_inconsistencies": dict(sorted(inconsistencies.items())),
         "examples": examples,
         "inconsistent_examples": inconsistent_examples,
+        "execution_bindings": dict(sorted(bindings.items())),
+        "execution_binding_examples": binding_examples,
         "ok": counts["disagrees"] == 0 and counts["record_missing"] == 0
-        and counts["manifest_unrecorded"] == 0 and not inconsistencies,
+        and counts["manifest_unrecorded"] == 0 and not inconsistencies
+        and set(bindings) <= {BINDING_BOUND, BINDING_NOT_APPLICABLE},
     }
+
+
+#: Issue #348: the execution binding of a result against its run (``setting_check``)
+BINDING_BOUND = "bound"  # the column is BOUND to the binding the v7 run launched it with
+BINDING_NOT_APPLICABLE = "not_applicable"  # a run before v7 (no binding)
+BINDING_MISSING = "missing"  # a v7 run's result without the column
+BINDING_INVALID = "invalid"  # the column does not validate
+BINDING_UNBOUND = "unbound"  # the column says the child was not given the binding
+BINDING_OTHER = "other_binding"  # the column names another binding than the run's
+
+
+def expected_binding_digest(run_manifest: Mapping[str, str]) -> Optional[str]:
+    """The binding a v7 run manifest launches its pairs with (``None`` before v7 or
+    when the manifest does not describe one: ``binding_state`` then reports it)."""
+    from scripts.function_tracer_pcode.reporting.execution_receipt import (
+        ANALYSIS_CONFIG_V7_SCHEMA,
+        concrete_execution_binding_digest,
+    )
+
+    config, _error = _analysis_config(run_manifest)
+    if config is None or config.get("schema") != ANALYSIS_CONFIG_V7_SCHEMA:
+        return None
+    return concrete_execution_binding_digest(config)
+
+
+def binding_state(column: Optional[Mapping[str, Any]], expected: Optional[str]) -> str:
+    """One result's binding against its run (a run before v7 is ``not_applicable``)."""
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        STATE_BOUND,
+        BindingRefused,
+        validate_binding_record,
+    )
+
+    if expected is None:
+        return BINDING_NOT_APPLICABLE
+    if column is None:
+        return BINDING_MISSING
+    try:
+        record = validate_binding_record(column)
+    except BindingRefused:
+        return BINDING_INVALID
+    if record["state"] != STATE_BOUND:
+        return BINDING_UNBOUND
+    return BINDING_BOUND if record["binding_digest"] == expected else BINDING_OTHER
 
 
 # --------------------------------------------------------------------------

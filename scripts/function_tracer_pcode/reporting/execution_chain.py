@@ -562,15 +562,45 @@ def build_receipt_binary_shas(build_receipts: Sequence[Any]) -> Dict[str, Option
     return shas
 
 
+def expected_target_extension(
+    analysis_config: Mapping[str, Any], run_rows: Mapping[str, str],
+) -> Optional[Dict[str, str]]:
+    """The target fields a pair of a v7 run must name (Issue #348), else ``None``.
+
+    The execution binding is derived from the run's v7 analysis config; the
+    environment digest from the run's environment rows (``ValueError`` when the
+    rows are missing or the manifest's recorded digest is not theirs).
+    """
+    from scripts.function_tracer_pcode.reporting.execution_receipt import (
+        ANALYSIS_CONFIG_V7_SCHEMA,
+        KEY_EXECUTION_ENVIRONMENT_DIGEST,
+        concrete_execution_binding_digest,
+        run_execution_environment_digest,
+    )
+
+    if analysis_config.get("schema") != ANALYSIS_CONFIG_V7_SCHEMA:
+        return None
+    environment = run_execution_environment_digest(run_rows)
+    if run_rows.get(KEY_EXECUTION_ENVIRONMENT_DIGEST) != environment:
+        raise ValueError("the run manifest's execution environment digest is not its rows' digest")
+    return {
+        "concrete_execution_binding_digest": concrete_execution_binding_digest(analysis_config),
+        "execution_environment_digest": environment,
+    }
+
+
 def check_pair_status(
     root: Path, relative: str, *, public_key_path: Path, source_digest: str,
     config_digest: str, binary_shas: Mapping[str, Optional[str]],
+    target_extension: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Optional[Mapping[str, Any]], Optional[str], Optional[str]]:
     """One expected pair: ``(payload, body, None)`` when decided and consistent.
 
     Otherwise ``(payload or None, None, reason)`` with a named reason.  Shared
     by the chain verifier and the post-run identity audit, so the two never
-    disagree about what a valid pair of a tree is.
+    disagree about what a valid pair of a tree is.  ``target_extension`` (a v7
+    run, Issue #348) is what the target's execution binding and environment
+    digests must be; without it the target must be a v1 target.
     """
     from scripts.function_tracer_pcode.authority.decision.pair_status_authority import (
         FINALIZATION_DURABLE,
@@ -593,6 +623,18 @@ def check_pair_status(
     if (
         target.get("analysis_source_digest") != source_digest
         or target.get("analysis_config_digest") != config_digest
+    ):
+        return payload, None, R_TARGET
+    from scripts.function_tracer_pcode.authority.decision.pair_target import (
+        PAIR_EXECUTION_TARGET_SCHEMA_V1,
+        PAIR_EXECUTION_TARGET_SCHEMA_V2,
+    )
+
+    if target_extension is None:
+        if target.get("schema") != PAIR_EXECUTION_TARGET_SCHEMA_V1:
+            return payload, None, R_TARGET
+    elif target.get("schema") != PAIR_EXECUTION_TARGET_SCHEMA_V2 or any(
+        target.get(key) != value for key, value in target_extension.items()
     ):
         return payload, None, R_TARGET
     if expected_status_path(target) != relative:
@@ -778,11 +820,23 @@ def verify_execution_chain(root: Path) -> Dict[str, Any]:
     binary_shas = build_receipt_binary_shas(publication["build_receipts"])
     executed_by: Dict[str, int] = {run_id: 0 for run_id in starts}
     reused_set = set(reused)
+    # Issue #348: a v7 run's pairs name its execution binding and environment
+    try:
+        target_extension = expected_target_extension(
+            publication["analysis_config"],
+            starts.get(latest) or _parse_key_values(
+                (root / RUN_MANIFEST_FILE).read_text(encoding="utf-8")
+            ),
+        )
+    except (OSError, UnicodeError, ValueError, KeyError) as exc:
+        fail(R_CONDITIONS, f"the run's execution binding or environment: {exc}")
+        return done()
     for relative in expected:
         payload, body, reason = check_pair_status(
             root, relative, public_key_path=key_path,
             source_digest=publication["analysis_source_digest_start"],
             config_digest=publication["analysis_config_digest"], binary_shas=binary_shas,
+            target_extension=target_extension,
         )
         if reason is not None:
             fail(reason, relative)

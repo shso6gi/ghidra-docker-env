@@ -5,11 +5,17 @@ from __future__ import annotations
 import hashlib
 import argparse
 import json
+import re
 from pathlib import Path
 import subprocess
 from typing import Any, Mapping
 
 from scripts.function_tracer_pcode.authority.contracts import authority_digest
+from scripts.function_tracer_pcode.authority.decision.pair_target import (
+    PAIR_EXECUTION_TARGET_KIND,
+    PAIR_EXECUTION_TARGET_SCHEMA,
+    seal_pair_execution_target,
+)
 
 
 SOURCE_ROOTS = (
@@ -21,8 +27,6 @@ SOURCE_ROOTS = (
     "scripts/eqbench",
     "scripts/function_tracer_pcode",
 )
-PAIR_EXECUTION_TARGET_SCHEMA = "eqbench-pair-execution-target-v1"
-PAIR_EXECUTION_TARGET_KIND = "PairExecutionTargetReceipt"
 GIT_STATE_UNAVAILABLE = "unavailable"
 GIT_DIRTY_UNKNOWN = "unknown"
 GIT_DIRTY_YES = "1"
@@ -151,10 +155,24 @@ def build_pair_execution_target(
     function_name: str, left_binary_id: str, right_binary_id: str,
     source_path: Path, left_binary_path: Path, right_binary_path: Path,
     analysis_source_digest: str, analysis_config_digest: str,
+    concrete_execution_binding_digest: str, execution_environment_digest: str,
 ) -> Mapping[str, Any]:
+    """The pair execution target (``eqbench-pair-execution-target-v2``, Issue #348).
+
+    Besides the inputs and the analysis source / config digests, it names the
+    execution binding the pair is launched with (the child and the classifier
+    check it) and the execution environment, so a signed status is reused only
+    under the identity, binding and environment it was produced with.
+    """
     source_relative, source_sha256 = _relative_file(repo_root, source_path)
     left_relative, left_sha256 = _relative_file(repo_root, left_binary_path)
     right_relative, right_sha256 = _relative_file(repo_root, right_binary_path)
+    for name, value in (
+        ("concrete_execution_binding_digest", concrete_execution_binding_digest),
+        ("execution_environment_digest", execution_environment_digest),
+    ):
+        if not re.fullmatch(r"[0-9a-f]{64}", value or ""):
+            raise ValueError(f"{name} is not a sha256 digest: {value!r}")
     body = {
         "schema": PAIR_EXECUTION_TARGET_SCHEMA,
         "authority_kind": PAIR_EXECUTION_TARGET_KIND,
@@ -171,8 +189,37 @@ def build_pair_execution_target(
         "right_binary_sha256": right_sha256,
         "analysis_source_digest": analysis_source_digest,
         "analysis_config_digest": analysis_config_digest,
+        "concrete_execution_binding_digest": concrete_execution_binding_digest,
+        "execution_environment_digest": execution_environment_digest,
     }
-    return {**body, "target_digest": authority_digest(body)}
+    return seal_pair_execution_target(body)
+
+
+#: The environment rows (``execution_chain.environment_lines``) the execution
+#: environment digest binds (Issue #348): tool versions, the container's resource
+#: limits and the evaluation wrapper's fingerprint.
+EXECUTION_ENVIRONMENT_KEYS = (
+    "environment_fingerprint", "python_version", "ghidra_version", "java_version",
+    "z3_version", "cgroup_memory_max", "cgroup_cpu_max",
+)
+EXECUTION_ENVIRONMENT_SCHEMA = "eqbench-execution-environment-v1"
+
+
+def execution_environment_digest(rows: Mapping[str, str]) -> str:
+    """The digest of a run's environment rows (``ValueError`` when one is missing).
+
+    Every key of ``EXECUTION_ENVIRONMENT_KEYS`` must be present; a value that
+    could not be observed is ``unavailable`` and is bound as such (two runs that
+    both could not observe a version are not thereby shown to share it, but they
+    did record the same thing; the chain verifier keeps requiring equality too).
+    """
+    missing = [key for key in EXECUTION_ENVIRONMENT_KEYS if not rows.get(key)]
+    if missing:
+        raise ValueError(f"execution environment rows missing: {', '.join(missing)}")
+    return authority_digest({
+        "schema": EXECUTION_ENVIRONMENT_SCHEMA,
+        "rows": {key: rows[key] for key in EXECUTION_ENVIRONMENT_KEYS},
+    })
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -191,6 +238,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--right-binary-path")
     parser.add_argument("--analysis-source-digest")
     parser.add_argument("--analysis-config-digest")
+    parser.add_argument("--concrete-execution-binding-digest")
+    parser.add_argument("--execution-environment-digest")
     args = parser.parse_args(argv)
     repo_root = Path(args.repo_root)
     if args.print_source_digest:
@@ -204,7 +253,8 @@ def main(argv: list[str] | None = None) -> int:
             "sample_identity", "output_sample_relative_path", "function_name",
             "left_binary_id", "right_binary_id", "source_path",
             "left_binary_path", "right_binary_path", "analysis_source_digest",
-            "analysis_config_digest",
+            "analysis_config_digest", "concrete_execution_binding_digest",
+            "execution_environment_digest",
         )
         if any(not getattr(args, name) for name in names):
             parser.error("pair target construction requires every identity input")
@@ -220,6 +270,8 @@ def main(argv: list[str] | None = None) -> int:
             right_binary_path=Path(args.right_binary_path),
             analysis_source_digest=args.analysis_source_digest,
             analysis_config_digest=args.analysis_config_digest,
+            concrete_execution_binding_digest=args.concrete_execution_binding_digest,
+            execution_environment_digest=args.execution_environment_digest,
         )
         print(json.dumps(payload, sort_keys=True))
         return 0

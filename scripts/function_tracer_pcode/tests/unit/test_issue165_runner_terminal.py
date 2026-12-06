@@ -93,6 +93,8 @@ printf 'runtime_run_id=%s\n' "$RUNTIME_RUN_ID" > "__TMP__/start-manifest.txt"
 validation_execution_chain "$PYTHON_BIN" start --root "$OUTPUT_BASE_DIR" \
     --run-id "$RUNTIME_RUN_ID" --manifest "__TMP__/start-manifest.txt" || exit 9
 FT_EXPANDER_DEDUP_CASE_LIMIT=0; FT_CALLEE_UNBOUND_REUSE=0; FT_CALLEE_UNBOUND_REUSE_SHADOW=0
+# Issue #348: the runner gives every child the binding it launches it with
+CONCRETE_CLI_ARGS=(__CONCRETE_ARGS__)
 STACK_DUMP_ARTIFACT_STATE_FILE="__TMP__/stack-dump-state.tsv"
 export ISSUE165_HARNESS_RECORDS="__TMP__/harness"
 
@@ -132,9 +134,34 @@ def _extract(source: str, name: str) -> str:
     return "\n".join(lines[start:end + 1])
 
 
-def _target(function: str) -> dict:
+#: Issue #348: the installed Ghidra version of the harness (a fake installation:
+#: ``application.properties`` only, so the decision contract can be built without Ghidra)
+HARNESS_GHIDRA_VERSION = "12.0.1-harness"
+#: the binding a ``foreigntargetpair`` target names instead of the run's
+FOREIGN_BINDING = "f" * 64
+
+
+def harness_binding() -> str:
+    """The binding the harness runner launches every child with: no concrete stage (no
+    analysis deadline), promotion off, the decision contract of the fake installation."""
+    from scripts.function_tracer_pcode.authority.decision.decision_contract import (
+        build_decision_contract,
+    )
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        build_execution_binding,
+    )
+    from scripts.function_tracer_pcode.concrete.stage_plan import build_stage_plan
+
+    return build_execution_binding(
+        plan=build_stage_plan(stages=(), budget_seconds=0),
+        main_promotion="off",
+        contract=build_decision_contract(ghidra_version=HARNESS_GHIDRA_VERSION),
+    ).digest
+
+
+def _target(function: str, binding: str) -> dict:
     body = {
-        "schema": "eqbench-pair-execution-target-v1",
+        "schema": "eqbench-pair-execution-target-v2",
         "authority_kind": "PairExecutionTargetReceipt",
         **{name: f"t18-{name}" for name in (
             "sample_identity", "output_sample_relative_path", "left_binary_id",
@@ -143,13 +170,28 @@ def _target(function: str) -> dict:
             "analysis_source_digest", "analysis_config_digest",
         )},
         "function_name": function,
+        "concrete_execution_binding_digest": (
+            FOREIGN_BINDING if function == "foreigntargetpair" else binding
+        ),
+        "execution_environment_digest": "e" * 64,
     }
     return {**body, "target_digest": authority_digest(body)}
 
 
 @pytest.fixture(scope="module")
 def runner_result(tmp_path_factory):
-    tmp = tmp_path_factory.mktemp("t18")
+    return run_runner_harness(tmp_path_factory.mktemp("t18"), PAIRS)
+
+
+def run_runner_harness(tmp: Path, pairs) -> tuple:
+    """Run ``run_pair`` of the real runner for ``pairs`` (functions of ``runner_child``)
+    under the real supervisor, classifier and pair-status seal."""
+    binding = harness_binding()
+    ghidra = tmp / "ghidra" / "Ghidra"
+    ghidra.mkdir(parents=True)
+    (ghidra / "application.properties").write_text(
+        f"application.name=Ghidra\napplication.version={HARNESS_GHIDRA_VERSION}\n", encoding="utf-8",
+    )
     (tmp / "runtmp").mkdir()
     (tmp / "harness").mkdir()
     keys = tmp / "keys"
@@ -162,9 +204,9 @@ def runner_result(tmp_path_factory):
     (tmp / "left.bin").write_bytes(b"left")
     (tmp / "right.bin").write_bytes(b"right")
     (tmp / "targets").mkdir()
-    for function in PAIRS:
+    for function in pairs:
         (tmp / "targets" / f"{function}.json").write_text(
-            json.dumps(_target(function), sort_keys=True), encoding="utf-8",
+            json.dumps(_target(function, binding), sort_keys=True), encoding="utf-8",
         )
     wrapper = tmp / "python-wrapper"
     wrapper.write_text(_WRAPPER, encoding="utf-8")
@@ -176,11 +218,18 @@ def runner_result(tmp_path_factory):
     script = (
         _SCRIPT.replace("__FUNCTIONS__", functions)
         .replace("__REPO__", str(REPO_ROOT)).replace("__TMP__", str(tmp))
-        .replace("__PAIRS__", " ".join(PAIRS))
+        .replace("__PAIRS__", " ".join(pairs))
+        .replace("__CONCRETE_ARGS__", " ".join((
+            "--no-concrete-replay", "--concrete-main-promotion", "off",
+            "--concrete-execution-binding", binding,
+        )))
     )
     completed = subprocess.run(
         ["bash", "-c", script], cwd=REPO_ROOT, capture_output=True, text=True,
-        timeout=600, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        timeout=600, env={
+            **os.environ, "PYTHONPATH": str(REPO_ROOT),
+            "GHIDRA_INSTALL_DIR": str(tmp / "ghidra"),
+        },
     )
     return tmp, completed
 
