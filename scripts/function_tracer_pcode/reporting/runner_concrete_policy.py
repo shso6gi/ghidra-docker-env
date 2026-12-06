@@ -55,6 +55,8 @@ from scripts.function_tracer_pcode.reporting.runner_timeout_policy import (
 
 STAGES_VARIABLE = "EQBENCH_CONCRETE_STAGES"
 BUDGET_VARIABLE = "EQBENCH_CONCRETE_BUDGET"
+#: Issue #344 (E5 PR-B): the concrete main promotion setting of a run
+PROMOTION_VARIABLE = "EQBENCH_CONCRETE_MAIN_PROMOTION"
 
 #: 段なしの綴り（空文字列は「未指定」なので、無効は明示的にこう書く）
 NO_STAGES = "none"
@@ -77,6 +79,17 @@ MANIFEST_KEYS: Tuple[str, ...] = (
     KEY_BUDGET,
     KEY_INACTIVE_REASON,
 )
+#: 具体実行の主判定への昇格の設定の key（run manifest。runner は ``off`` しか書かない）
+KEY_MAIN_PROMOTION = "concrete_main_promotion"
+PROMOTION_KEYS: Tuple[str, ...] = (KEY_MAIN_PROMOTION,)
+#: runner が ``on`` を拒否する理由（Issue #344、計画 v2 §4.4 の 3 区別）
+PROMOTION_ON_REFUSAL = (
+    f"{PROMOTION_VARIABLE}=on is refused before any pair runs: the promotion setting is not part "
+    "of the run's execution identity yet (E6), and even with it bound an evaluation run with "
+    "promotion on starts only after the v2.3 §3.2 start conditions and the user's approval; "
+    "production promotion is E7. Use off (the default)."
+)
+
 #: 結果の契約の宣言の key（run manifest。`MANIFEST_KEYS` = 設定とは別）
 KEY_RESULT_CONTRACT_NOT_EQ = "result_contract_not_eq"
 RESULT_CONTRACT_KEYS: Tuple[str, ...] = (KEY_RESULT_CONTRACT_NOT_EQ,)
@@ -161,6 +174,22 @@ class RunnerConcretePolicy:
         }
 
 
+def resolve_main_promotion(raw: Optional[str]) -> str:
+    """runner の昇格の設定（Issue #344 E5 PR-B）: 未指定・空・``off`` は ``off``、``on`` は拒否。
+
+    ``on`` を受け付けるのは、E6 で設定が identity に入り、on の評価の開始条件（v2.3 §3.2）と
+    ユーザーの承認が揃ったとき（評価用の run に限る）。それまでは実行の前に
+    `ConcretePolicyError`（runner は pair を始めずに exit 1）。綴りは推測しない。
+    """
+
+    value = raw or "off"
+    if value == "off":
+        return "off"
+    if value == "on":
+        raise ConcretePolicyError(PROMOTION_ON_REFUSAL)
+    raise ConcretePolicyError(f"{PROMOTION_VARIABLE} must be 'off' or 'on': {raw!r}")
+
+
 def resolve_runner_concrete_policy(
     *,
     stages: Optional[str],
@@ -219,6 +248,9 @@ def _build_parser() -> argparse.ArgumentParser:
     resolve.add_argument("--stages", default="", help=f"raw {STAGES_VARIABLE} ('' = unset)")
     resolve.add_argument("--budget", default="", help=f"raw {BUDGET_VARIABLE} ('' = unset)")
     resolve.add_argument(
+        "--main-promotion", default="", help=f"raw {PROMOTION_VARIABLE} ('' = unset = off; on is refused)",
+    )
+    resolve.add_argument(
         "--analysis-timeout-enabled", required=True, choices=("0", "1"),
         help="the resolved analysis_timeout_enabled of runner_timeout_policy",
     )
@@ -228,6 +260,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
+        promotion = resolve_main_promotion(args.main_promotion)
         policy, warning = resolve_runner_concrete_policy(
             stages=args.stages,
             budget=args.budget,
@@ -242,6 +275,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"{key}={value}")
     for key, value in result_contract_fields().items():
         print(f"{key}={value}")
+    print(f"{KEY_MAIN_PROMOTION}={promotion}")
     for value in policy.cli_args():
         print(f"cli_arg={value}")
     return 0

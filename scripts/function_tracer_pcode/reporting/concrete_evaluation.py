@@ -180,6 +180,8 @@ class PairFacts:
     #: Issue #344: the NOT_EQ contract column and its builder's diagnostic state
     not_eq_contract: Optional[Mapping[str, Any]] = None
     not_eq_contract_state: Optional[Mapping[str, Any]] = None
+    #: Issue #344 PR-B: the ``contradiction_records`` column (an EQ / concrete pair's class)
+    contradiction_records: Optional[Any] = None
     not_eq_contract_seconds: Optional[float] = None
     decision_receipt_digest: Optional[str] = None
     #: Issue #344: the pair's own objects a contract column is joined against
@@ -338,6 +340,7 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     facts.not_eq_contract = contract if isinstance(contract, Mapping) else None
     contract_state = diagnostics.get("not_eq_contract")
     facts.not_eq_contract_state = contract_state if isinstance(contract_state, Mapping) else None
+    facts.contradiction_records = payload.get("contradiction_records")
     decision = payload.get("decision_receipt")
     facts.decision_receipt_digest = _text(decision.get("receipt_digest")) if isinstance(decision, Mapping) else None
     rows = []
@@ -384,7 +387,10 @@ def _contract_refs(payload: Mapping[str, Any]) -> Dict[str, Any]:
             for name, value in premise.get("payload") or ():
                 if name in ("languages", "compiler_specs"):
                     pcode[name] = list(value)
+    promotion = mapping(bundle.get("concrete_promotion_authority"))
     return {
+        # Issue #344 PR-B: the promotion authority the decision was made with (setting on only)
+        "promotion_authority": promotion,
         "decision_receipt": mapping(payload.get("decision_receipt")),
         "conditional_receipt": (
             {key: value for key, value in conditional.items() if key != "assumption_set"} if conditional else None
@@ -1470,11 +1476,15 @@ def _sparing_from_scope(
     """The declarations that spared evidence ``index`` -- recomputed from the scope and the registry."""
 
     sparing = set()
+    # a declaration sets a row aside as DISJOINT (admitted for the lane) or, in the main
+    # lane, as DECLARATION_NOT_ADMITTED_FOR_LANE (declared and disjoint, admitted for the
+    # conditional lane only); both are listed, with the lanes the registry admits
+    set_aside = ("DISJOINT", "DECLARATION_NOT_ADMITTED_FOR_LANE")
     for cause in scope.get("causes") or ():
         if not isinstance(cause, Mapping):
             continue
         bases = cause.get("bases") or ()
-        if index < len(bases) and bases[index] == "DISJOINT":
+        if index < len(bases) and bases[index] in set_aside:
             reason = reason_of.get(cause.get("cause_id"))
             declaration = registry.declaration_for(reason) if reason else None
             if declaration is None:
@@ -1558,6 +1568,13 @@ def contract_join_problems(f: PairFacts, column: Mapping[str, Any], registry: An
         index, item = located
         if item.get("proof_kind") != inputs["proof_kind"]:
             problems.append("join_proof_kind")
+        promotion = record.get("promotion") or {}
+        authority = refs.get("promotion_authority")
+        if promotion.get("setting") == "on" and promotion.get("authority_digest") is not None and (
+            not isinstance(authority, Mapping) or authority.get("authority_digest") != promotion["authority_digest"]
+            or (authority.get("judgment") or {}).get("state") != promotion.get("judgment")
+        ):
+            problems.append("join_promotion_authority")
         if inputs["family"] == "SMT_COUNTEREXAMPLE":
             if lane == "UNCONDITIONAL":
                 receipt_row = decisive.get(binding["evidence_receipt_digest"])
@@ -1568,7 +1585,19 @@ def contract_join_problems(f: PairFacts, column: Mapping[str, Any], registry: An
                 ):
                     problems.append("join_counterexample_replay")
             continue
-        evidence = f.concrete_evidence_column
+        if lane == "UNCONDITIONAL":
+            # a promoted concrete receipt: its evidence is the promotion authority's, and the
+            # decisive receipt names that record (it has no decisive event of its own)
+            evidence = authority.get("evidence") if isinstance(authority, Mapping) else None
+            receipt_row = decisive.get(binding["evidence_receipt_digest"])
+            if receipt_row is None or receipt_row.get("proof_kind") != "CONCRETE_COUNTEREXAMPLE" or (
+                receipt_row.get("proof_artifact_digest") != binding["evidence_record_digest"]
+            ):
+                problems.append("join_decisive_receipt")
+            if promotion.get("judgment") != "PROMOTED":
+                problems.append("join_promotion_authority")
+        else:
+            evidence = f.concrete_evidence_column
         if not isinstance(evidence, Mapping) or binding["evidence_record_digest"] != evidence.get("record_digest"):
             problems.append("join_evidence_record")
             continue
@@ -1809,8 +1838,65 @@ def build_report_from_trees(baseline: Tree, treatment: Tree, allowed: Sequence[s
         "funnel": funnel(treatment),
         "cost": cost(baseline, treatment),
         "not_eq_contract": {"baseline": not_eq_contract(baseline), "treatment": not_eq_contract(treatment)},
+        "contradiction": {"baseline": contradiction(baseline), "treatment": contradiction(treatment)},
     }
     return report
+
+
+def contradiction(tree: Tree) -> Dict[str, Any]:
+    """Issue #344 PR-B: each EQ / concrete pair's classification, re-read and joined.
+
+    A record must follow from its checks (``classification_from_json``) and explain its
+    lane's receipt in the payload (``contradiction_join_problem``): a B2 / C UNKNOWN,
+    which names no active cause, is traced by it.
+    """
+    from scripts.function_tracer_pcode.authority.decision.contradiction import (
+        ContradictionLane,
+        contradiction_join_problem,
+        contradiction_record_from_json,
+    )
+
+    classes: Counter = Counter()
+    problems: Counter = Counter()
+    examples: List[str] = []
+    for key, f in tree.facts.items():
+        if f.contradiction_records is None:
+            continue
+        refs = f.contract_refs or {}
+        receipts = {
+            ContradictionLane.UNCONDITIONAL: (refs.get("decision_receipt"), "outcome"),
+            ContradictionLane.CONDITIONAL: (refs.get("conditional_receipt"), "conditional_outcome"),
+        }
+        lanes = []
+        try:
+            records = [contradiction_record_from_json(item) for item in f.contradiction_records]
+        except (TypeError, ValueError, KeyError, AttributeError):
+            records, problem = [], "unreadable"
+        else:
+            problem = None if records else "empty_column"
+        for record in records:
+            receipt, outcome_key = receipts[record.lane]
+            lanes.append(record.lane)
+            problem = problem or (
+                "receipt_missing" if not isinstance(receipt, Mapping) else contradiction_join_problem(
+                    record, result_occurrence_id=receipt.get("result_occurrence_id"),
+                    receipt_digest=receipt.get("receipt_digest"), outcome=receipt.get(outcome_key),
+                )
+            )
+            classes[(record.lane.value, record.classification.klass.value,
+                     "applied" if record.applied else "recorded")] += 1
+        if len(lanes) != len(set(lanes)):
+            problem = problem or "lane_repeated"
+        if problem is not None:
+            problems[problem] += 1
+            if len(examples) < 20:
+                examples.append(f"{problem}: {'/'.join(key)}")
+    return {
+        "ok": not problems,
+        "classes": {"/".join(k): v for k, v in sorted(classes.items())},
+        "problems": dict(sorted(problems.items())),
+        "examples": examples,
+    }
 
 
 def report_exit_code(report: Mapping[str, Any]) -> int:
@@ -1821,6 +1907,9 @@ def report_exit_code(report: Mapping[str, Any]) -> int:
         return EXIT_INTEGRITY
     contract = report.get("not_eq_contract") or {}
     if not all((contract.get(s) or {}).get("ok", True) for s in sides):
+        return EXIT_INTEGRITY
+    classified = report.get("contradiction") or {}
+    if not all((classified.get(s) or {}).get("ok", True) for s in sides):
         return EXIT_INTEGRITY
     reconstruction = report["blocked"]["reconstruction"]
     if (reconstruction.get("record_disagrees") or reconstruction.get("rebuild_disagrees")
@@ -2078,6 +2167,11 @@ def format_report(report: Mapping[str, Any]) -> str:
         lines.append(f"  V {contract['validity_levels']}; means {contract['means']}")
         lines.append(f"  M2 binding {contract['m2_binding']}; hazards {contract['hazards']}")
         lines.append(f"  bytes {contract['column_bytes']}; seconds {contract['builder_seconds']}")
+    for side in ("baseline", "treatment"):
+        classified = (report.get("contradiction") or {}).get(side) or {}
+        if classified:
+            lines.append(f"EQ / concrete classes ({side}): ok={classified['ok']} {classified['classes']} "
+                         f"problems {classified['problems']}")
     return "\n".join(lines) + "\n"
 
 

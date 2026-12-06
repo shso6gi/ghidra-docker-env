@@ -435,8 +435,13 @@ def issue_conditional_decision_with_scope(
     result: Any = None,
     concrete_artifact: Any = None,
     concrete_reliance: Any = None,
+    apply_contradiction: bool = False,
 ) -> Any:
     """proof artifact を conditional 列の ``ConditionalDecisionReceipt`` にする。
+
+    Issue #344（E5 PR-B）: 外部 callee の lane の EQ closure と具体実行の反例が両方 decisive なら、
+    その組を ``contradiction`` で分類する（常に記録する）。分類が列を決めるのは
+    ``apply_contradiction``（昇格の設定 on）のときだけで、off では従来どおり ERROR。
 
     返り値は receipt と、その導出に使った obligation scope の記録（Issue #325）の組
     （``ConditionalDecisionFinalization``）。具体実行の反例が依存した事実の閉包は、その証拠
@@ -531,6 +536,13 @@ def issue_conditional_decision_with_scope(
             )
             for proof_kind, digest, _premises, _causes in decisive
         )
+    kinds = {kind for kind, _digest, _premises, _causes in decisive}
+    classification = None
+    if (
+        ConditionalDecisiveProofKind.CONDITIONAL_EQ_CLOSURE in kinds
+        and ConditionalDecisiveProofKind.CONDITIONAL_CONCRETE_COUNTEREXAMPLE in kinds
+    ):
+        classification = _classify_conditional_pair(artifact, concrete_artifact)
     authority = ConditionalFinalizationAuthority(
         lane_projection.result_occurrence_id,
         unconditional_decision,
@@ -538,8 +550,39 @@ def issue_conditional_decision_with_scope(
         assumption_set,
         conditional_decisive_proof_receipts=receipts,
         concrete_reliance=concrete_reliance,
+        contradiction=classification,
+        apply_contradiction=bool(apply_contradiction),
     )
     return finalize_conditional_decision_with_scope(authority)
+
+
+def _classify_conditional_pair(artifact: Any, concrete_artifact: Any) -> Any:
+    """The classification of a conditional EQ closure / concrete NOT_EQ pair (Issue #344).
+
+    Reads the EQ artifact's assumption kinds and the research premise manifest,
+    and the concrete evidence record; a failure to read is class C.
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.contradiction import (
+        EqSideFacts,
+        classify_contradiction_safely,
+        evaluate_checks,
+    )
+    from scripts.function_tracer_pcode.authority.decision.research_premises import (
+        production_research_premise_manifest,
+    )
+
+    def checks():
+        manifest = production_research_premise_manifest().to_json()
+        eq_side = EqSideFacts(
+            manifest=manifest,
+            assumption_kinds=tuple(sorted({premise.kind.value for premise in artifact.assumption_set})),
+        )
+        return evaluate_checks(
+            eq_side, concrete_evidence=concrete_artifact.evidence.to_json(), concrete_manifest=manifest,
+        )
+
+    return classify_contradiction_safely(checks)
 
 
 class _PostDecisionConsumer:
@@ -712,6 +755,7 @@ def run_production_conditional_lane(
     concrete_record: Any = None,
     sealed_stream: Any = None,
     external_lane: bool = True,
+    main_promotion: str = "off",
 ) -> Optional[Mapping[str, Any]]:
     """production の conditional lane。``result`` の conditional 列だけを触る。
 
@@ -855,12 +899,30 @@ def run_production_conditional_lane(
             artifact=external,
             result=result,
             concrete_artifact=concrete if concrete_decisive else None,
+            apply_contradiction=main_promotion == "on",
         )
         receipt = finalization.receipt
+        if finalization.contradiction is not None:
+            # Issue #344: the classification of an EQ / concrete pair (recorded off, applied on)
+            extra["contradiction"] = {
+                **finalization.contradiction.to_json(),
+                "applied": finalization.contradiction_applied,
+            }
         attach_conditional_decision(
             result, receipt, finalization.obligation_scope,
             concrete_evidence=concrete.evidence if concrete_decisive else None,
         )
+        if finalization.contradiction is not None:
+            # Issue #344: the classification as a column joined to the receipt (the
+            # diagnostic above may be truncated; a B2 / C UNKNOWN is traced by this)
+            from scripts.function_tracer_pcode.authority.decision.production_cutover import (
+                attach_contradiction_record,
+            )
+
+            attach_contradiction_record(
+                result, lane="CONDITIONAL", applied=finalization.contradiction_applied,
+                classification=finalization.contradiction,
+            )
         # Issue #344 (E5): the external-callee artifact the column rests on, for the
         # NOT_EQ contract record (read after the lane; never a decision input)
         result._conditional_external_artifact = external

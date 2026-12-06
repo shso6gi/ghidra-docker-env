@@ -194,13 +194,17 @@ def _operational_binary_content_identity(value: Any) -> str:
     raise ValueError("binary content identity is not canonical")
 
 
-def _profiled_finish(connector: Any, session: Any, result: Any, pre_seal: Any = None) -> Any:
+def _profiled_finish(
+    connector: Any, session: Any, result: Any, pre_seal: Any = None, concrete_promotion: Any = None,
+) -> Any:
     """``connector.finish`` を呼ぶ。環境変数
     ``UNKNOWN_TAXONOMY_V2_PROFILE_FINISH_DIR`` が設定されていれば cProfile の
     統計をそのディレクトリへ書く（診断専用、判定には影響しない）。"""
     import os
 
     extra = {} if pre_seal is None else {"pre_seal": pre_seal}
+    if concrete_promotion is not None:
+        extra["concrete_promotion"] = concrete_promotion
     profile_dir = os.environ.get("UNKNOWN_TAXONOMY_V2_PROFILE_FINISH_DIR")
     if not profile_dir:
         return connector.finish(
@@ -283,6 +287,64 @@ def _concrete_pre_seal(checker: Any, result: Any, holder: Dict[str, Any]) -> Any
     return hook
 
 
+def concrete_promotion_setting(checker: Any) -> str:
+    """The checker's concrete main promotion setting (Issue #344; ``off`` without R)."""
+
+    options = getattr(checker, "concrete_replay", None)
+    setting = getattr(options, "main_promotion", "off") if options is not None else "off"
+    return setting if setting in ("off", "on") else "off"
+
+
+def _concrete_promotion_factory(checker: Any, holder: Dict[str, Any]) -> Any:
+    """The promotion authority of R's record, after the seal (Issue #344, E5 PR-B).
+
+    ``None`` with the setting off: the decision is then the stream's alone and
+    nothing of this runs.  The derivation contains its own failures as a refused
+    judgment (``not_eq_promotion._derive``); a failure before it (no record to read)
+    is recorded and judges nothing (the decision is the off one).
+    """
+
+    if concrete_promotion_setting(checker) != "on":
+        return None
+    from scripts.function_tracer_pcode.authority.decision.not_eq_promotion import (
+        build_promotion_authority,
+    )
+
+    def factory(stream: Any, projection: Any) -> Any:
+        record = holder.get("record")
+        try:
+            authority = build_promotion_authority(
+                setting="on", stream=stream, projection=projection,
+                artifact=getattr(record, "artifact", None),
+            )
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            holder["promotion_failure"] = f"{type(exc).__name__}: {exc}"[:300]
+            return None
+        holder["promotion"] = authority
+        return authority
+
+    return factory
+
+
+def _attach_concrete_promotion(result: Any, checker: Any, holder: Mapping[str, Any], evidence: Any) -> None:
+    """The promotion judgment as a diagnostic, and the authority for the contract record."""
+
+    setting = concrete_promotion_setting(checker)
+    authority = getattr(getattr(evidence, "pilot_result", None), "concrete_promotion_authority", None)
+    result._concrete_promotion = (setting, authority)
+    if setting != "on":
+        return
+    current = dict(getattr(result, "diagnostics", None) or {})
+    judgment = authority.judgment.to_json() if authority is not None else None
+    current["concrete_promotion"] = {
+        "setting": setting,
+        "judgment": judgment,
+        "authority_digest": authority.digest if authority is not None else None,
+        "failure": holder.get("promotion_failure"),
+    }
+    result.diagnostics = current
+
+
 def _attach_concrete_producer(result: Any, holder: Mapping[str, Any]) -> None:
     """R's record as a diagnostic of the result (never a verdict input)."""
 
@@ -315,6 +377,37 @@ def _attach_not_eq_contract(result: Any, *, candidate: Any, projection: Any, ses
         current = dict(getattr(result, "diagnostics", None) or {})
         current["not_eq_contract"] = dict(state)
         result.diagnostics = current
+    return state
+
+
+#: The durable ERROR of a promoted concrete NOT_EQ whose contract record could not be
+#: attached (Issue #344 PR-B).  The promotion authority checked the record before the
+#: decision (``not_eq_promotion.contract_record_preflight``), so this is an internal
+#: failure; the NOT_EQ is not issued without it (fail closed).
+PROMOTED_CONTRACT_UNATTACHED = "PROMOTED_CONCRETE_CONTRACT_UNATTACHED"
+
+
+def _adopted_concrete_not_eq(result: Any, pilot_result: Any) -> bool:
+    """A main NOT_EQ that adopted a promoted concrete receipt (Issue #344 PR-B)."""
+
+    from scripts.function_tracer_pcode.authority.decision.decision import DecisiveProofKind
+
+    outcome = getattr(getattr(result, "decision_receipt", None), "outcome", None)
+    if getattr(outcome, "value", None) != "NOT_EQ":
+        return False
+    return any(
+        getattr(receipt, "proof_kind", None) is DecisiveProofKind.CONCRETE_COUNTEREXAMPLE
+        for receipt in getattr(pilot_result, "decisive_proof_receipts", ()) or ()
+    )
+
+
+def _timed_not_eq_contract(result: Any, boundary_seconds: Dict[str, Any], **kwargs: Any) -> Mapping[str, Any]:
+    started = time.monotonic()
+    journal_stage_start("not_eq_contract", {"kind": "boundary"})
+    state = _attach_not_eq_contract(result, **kwargs)
+    boundary_seconds["not_eq_contract"] = time.monotonic() - started
+    journal_stage_end("not_eq_contract", boundary_seconds["not_eq_contract"], {"kind": "boundary"})
+    return state
 
 
 def _run_conditional_lane(
@@ -349,6 +442,9 @@ def _run_conditional_lane(
     concrete_kwargs = {} if concrete_record is None and not committed else {
         "concrete_record": concrete_record, "sealed_stream": sealed_stream, "external_lane": not committed,
     }
+    if concrete_promotion_setting(checker) == "on":
+        # Issue #344 (E5 PR-B): the contradiction classification decides the column only on
+        concrete_kwargs["main_promotion"] = "on"
     if stop_reason is None or (committed and concrete_record is not None):
         diagnostics = run_production_conditional_lane(
             result,
@@ -660,6 +756,12 @@ def run_check_from_binaries_with_v2_pilot(
         # checker has concrete execution configured; otherwise finish is called as before)
         concrete_hook = _concrete_pre_seal(checker, result, concrete_holder)
         finish_extra = {} if concrete_hook is None else {"pre_seal": concrete_hook}
+        # Issue #344 (E5 PR-B): the promotion of R's record (``None`` with the setting off)
+        promotion_factory = (
+            _concrete_promotion_factory(checker, concrete_holder) if concrete_hook is not None else None
+        )
+        if promotion_factory is not None:
+            finish_extra["concrete_promotion"] = promotion_factory
         try:
             # Issue #106 PR-106-A: authority の確定は期限で止めない（確定した判定を捨てない）
             with deadline_finalization():
@@ -731,6 +833,7 @@ def run_check_from_binaries_with_v2_pilot(
             )
             result._v2_dual_write_evidence = evidence
             result.v2_dual_write_pilot = dict(evidence.to_dict())
+            _attach_concrete_promotion(result, checker, concrete_holder, evidence)
             candidate_receipt, reconciliation_error = (
                 _reconcile_legacy_and_canonical_candidate(
                     session=session,
@@ -748,6 +851,20 @@ def run_check_from_binaries_with_v2_pilot(
             attach_canonical_decision(result, candidate_receipt)
             result.v2_dual_write_pilot["non_authoritative_shadow"] = False
             result.v2_dual_write_pilot["status"] = "CANONICAL_AUTHORITY"
+            contract_kwargs = dict(
+                candidate=evidence.pilot_result.candidate,
+                projection=evidence.pilot_result.reduction.projection,
+                session=session,
+            )
+            promoted_contract = None
+            if reconciliation_error is None and _adopted_concrete_not_eq(result, evidence.pilot_result):
+                # Issue #344 PR-B: a promoted concrete NOT_EQ is issued only with its contract
+                # record.  The authority built it before the decision (``contract_record_preflight``);
+                # it is built here before anything else of the decided pair is attached, and a
+                # failure (internal, binding mismatch, over bound) supersedes the receipt with a
+                # durable ERROR, as a reconciliation error does.  The record binds the receipt and
+                # the authority; neither binds the record (no circular digest).
+                promoted_contract = _timed_not_eq_contract(result, boundary_seconds, **contract_kwargs)
             if reconciliation_error is not None:
                 from scripts.function_tracer_pcode.authority.decision.canonical_result import (
                     attach_durable_error_finalization,
@@ -761,6 +878,26 @@ def run_check_from_binaries_with_v2_pilot(
                         "reconciliation_error": reconciliation_error,
                     }),
                 )
+            elif promoted_contract is not None and (
+                promoted_contract.get("state") != "attached" or getattr(result, "not_eq_contract", None) is None
+            ):
+                from scripts.function_tracer_pcode.authority.decision.canonical_result import (
+                    attach_durable_error_finalization,
+                )
+
+                result.not_eq_contract = None
+                result.error_message = PROMOTED_CONTRACT_UNATTACHED
+                result.failure_status = "promoted_concrete_contract_unattached"
+                attach_durable_error_finalization(
+                    result,
+                    execution_payload=execution_payload,
+                    error_kind=PROMOTED_CONTRACT_UNATTACHED,
+                    error_artifact_digest=authority_digest({
+                        "result_occurrence_id": session.identity.result_occurrence_id,
+                        "decision_receipt_digest": evidence.pilot_result.candidate.decision_receipt.receipt_digest,
+                        "not_eq_contract": dict(promoted_contract),
+                    }),
+                )
             else:
                 attach_canonical_relations(
                     result, evidence.pilot_result.reduction.projection
@@ -771,6 +908,18 @@ def run_check_from_binaries_with_v2_pilot(
                 )
                 if scope_record is not None:
                     attach_obligation_scope(result, scope_record)
+                # Issue #344 (E5 PR-B): the classification the main decision applied
+                # (an EQ_CLOSURE / concrete pair; unreachable while promotion requires
+                # NO_EQ_SIDE_EVIDENCE, recorded whenever it is applied)
+                main_contradiction = getattr(evidence.pilot_result.candidate, "contradiction", None)
+                if main_contradiction is not None:
+                    from scripts.function_tracer_pcode.authority.decision.production_cutover import (
+                        attach_contradiction_record,
+                    )
+
+                    attach_contradiction_record(
+                        result, lane="UNCONDITIONAL", applied=True, classification=main_contradiction,
+                    )
                 # Issue #20 PR-20-B3: 無条件 DecisionReceipt が確定したあと、
                 # UNKNOWN のときだけ conditional lane を回す。conditional 列は
                 # 別列で、is_equivalent / final_outcome / exit code は動かない。
@@ -796,23 +945,10 @@ def run_check_from_binaries_with_v2_pilot(
                     {"kind": "boundary"},
                 )
                 # Issue #344 (E5): the NOT_EQ contract record of every NOT_EQ (main or
-                # conditional).  Written after both columns are final; never a decision input.
-                not_eq_contract_started = time.monotonic()
-                journal_stage_start("not_eq_contract", {"kind": "boundary"})
-                _attach_not_eq_contract(
-                    result,
-                    candidate=evidence.pilot_result.candidate,
-                    projection=evidence.pilot_result.reduction.projection,
-                    session=session,
-                )
-                boundary_seconds["not_eq_contract"] = (
-                    time.monotonic() - not_eq_contract_started
-                )
-                journal_stage_end(
-                    "not_eq_contract",
-                    boundary_seconds["not_eq_contract"],
-                    {"kind": "boundary"},
-                )
+                # conditional).  Written after both columns are final; never a decision input
+                # (a promoted main NOT_EQ's record was built above, before the attachments).
+                if promoted_contract is None:
+                    _timed_not_eq_contract(result, boundary_seconds, **contract_kwargs)
                 # The CLI owns the final serialized payload (including binary
                 # content identities and timing).  Preserve exact issuer-owned
                 # objects here and seal the bundle only after that payload is

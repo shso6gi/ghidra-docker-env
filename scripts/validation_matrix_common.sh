@@ -106,6 +106,7 @@ validation_resolve_concrete_policy() {
             resolve \
             --stages "${EQBENCH_CONCRETE_STAGES-}" \
             --budget "${EQBENCH_CONCRETE_BUDGET-}" \
+            --main-promotion "${EQBENCH_CONCRETE_MAIN_PROMOTION-}" \
             --analysis-timeout-enabled "$ANALYSIS_TIMEOUT_ENABLED"
     )" || return 1
     CONCRETE_MANIFEST_LINES="$(printf '%s\n' "$output" | grep -v '^cli_arg=')"

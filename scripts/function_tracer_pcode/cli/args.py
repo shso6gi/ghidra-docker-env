@@ -221,6 +221,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--concrete-main-promotion",
+        choices=["off", "on"],
+        default="off",
+        help=(
+            "具体実行の反例を主判定へ昇格させるか（Issue #344 E5。デフォルト: off）。on でも、"
+            "契約の版が要求する条件がすべて確立したときだけ昇格する。runner は on を実行の前に拒否する"
+        ),
+    )
+    parser.add_argument(
         "--no-completed-recovery-proofs",
         action="store_true",
         help="completed recovery proof を結果へ反映しない（Phase 2 producer 検証用）",

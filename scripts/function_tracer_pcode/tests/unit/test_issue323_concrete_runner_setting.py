@@ -148,7 +148,9 @@ def test_the_module_cli_prints_the_values_then_the_arguments(capsys):
     assert out[len(policy.MANIFEST_KEYS): len(policy.MANIFEST_KEYS) + contracts] == [
         f"{key}={value}" for key, value in policy.result_contract_fields().items()
     ]
-    assert out[len(policy.MANIFEST_KEYS) + contracts:] == ["cli_arg=--concrete-replay-budget", "cli_arg=60"]
+    # Issue #344 PR-B: the promotion setting (the runner writes off only)
+    assert out[len(policy.MANIFEST_KEYS) + contracts] == "concrete_main_promotion=off"
+    assert out[len(policy.MANIFEST_KEYS) + contracts + 1:] == ["cli_arg=--concrete-replay-budget", "cli_arg=60"]
 
 
 def test_the_module_cli_exits_1_on_refusal(capsys):

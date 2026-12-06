@@ -101,6 +101,8 @@ FAMILY_SIDE: Mapping[ProofFamily, DecisionSide] = {
 FAMILY_BY_PROOF_KIND: Mapping[str, ProofFamily] = {
     "EQ_CLOSURE": ProofFamily.SMT_EQ_CLOSURE,
     "SAFE_COUNTEREXAMPLE": ProofFamily.SMT_COUNTEREXAMPLE,
+    # Issue #344 (E5 PR-B): a concrete counterexample promoted to the main verdict
+    "CONCRETE_COUNTEREXAMPLE": ProofFamily.CONCRETE_COUNTEREXAMPLE,
     "CONDITIONAL_EQ_CLOSURE": ProofFamily.SMT_EQ_CLOSURE,
     "CONDITIONAL_SAFE_COUNTEREXAMPLE": ProofFamily.SMT_COUNTEREXAMPLE,
     "CONDITIONAL_CONCRETE_COUNTEREXAMPLE": ProofFamily.CONCRETE_COUNTEREXAMPLE,

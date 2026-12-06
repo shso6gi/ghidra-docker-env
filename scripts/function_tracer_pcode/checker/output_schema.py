@@ -177,6 +177,21 @@ def not_eq_contract_max_bytes() -> int:
     return NOT_EQ_CONTRACT_MAX_BYTES
 
 
+def contradiction_records_max_bytes() -> int:
+    """The contradiction column's byte bound (Issue #344, E5 PR-B).
+
+    At most one record per lane, each bounded (``contradiction.MAX_VIOLATED_PREMISES``,
+    closed ASCII tokens); the column is measured under the widest encoding and never
+    written above ``CONTRADICTION_RECORDS_MAX_BYTES``.
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.contradiction import (
+        CONTRADICTION_RECORDS_MAX_BYTES,
+    )
+
+    return CONTRADICTION_RECORDS_MAX_BYTES
+
+
 def obligation_scope_max_bytes(policy: JsonEncodingPolicy) -> int:
     """obligation scope の記録 1 つの byte の上限（Issue #325。`ObligationScopeRecord.to_json`）。
 
@@ -367,6 +382,8 @@ def authority_field_bounds(policy: JsonEncodingPolicy = RESULT_JSON_POLICY) -> D
                    "one concrete evidence record, never issued above its bound (Issue #336)"),
         FieldBound("not_eq_contract", not_eq_contract_max_bytes(),
                    "one NOT_EQ contract column, never attached above its bound (Issue #344)"),
+        FieldBound("contradiction_records", contradiction_records_max_bytes(),
+                   "≤ 1 bounded classification record per lane (Issue #344 PR-B)"),
         FieldBound("c_active_base", _array_bytes(
             policy, MAX_RELATION_ROWS, row_max_bytes(C_ACTIVE_BASE_ROW, policy),
         ), f"≤ {MAX_RELATION_ROWS} relation rows",
