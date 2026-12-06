@@ -528,6 +528,8 @@ def _read_by_function(name: str, result: Any, options: OutputOptions) -> Any:
         return _conditional_concrete_evidence(result, options)
     if name == "not_eq_contract":
         return _not_eq_contract(result, options)
+    if name == "contradiction_records":
+        return _contradiction_records(result, options)
     if name == "unknown_recovery_backlog":
         return _unknown_recovery_backlog(result, options)
     if name == "diagnostics":
@@ -688,6 +690,32 @@ def _not_eq_contract(r: Any, _o: OutputOptions) -> Any:
     return not_eq_contract_payload(column, receipt=receipt)
 
 
+def _contradiction_records(r: Any, _o: OutputOptions) -> Any:
+    """Issue #344 (E5 PR-B): each lane's EQ / concrete classification, joined to its receipt."""
+
+    from scripts.function_tracer_pcode.authority.decision.conditional import ConditionalDecisionReceipt
+    from scripts.function_tracer_pcode.authority.decision.contradiction import (
+        ContradictionColumn,
+        contradiction_column_payload,
+    )
+    from scripts.function_tracer_pcode.authority.decision.decision import DecisionReceipt
+
+    column = live_values.attribute(r, "contradiction_records")
+    if column is None:
+        return ABSENT
+    if not package_instance(column, ContradictionColumn):
+        raise TypeError("the contradiction column requires an exact ContradictionColumn")
+    receipt = live_values.attribute(r, "decision_receipt")
+    if not package_instance(receipt, DecisionReceipt):
+        raise ValueError("a contradiction column without its DecisionReceipt")
+    conditional = live_values.attribute(r, "conditional_decision_receipt")
+    if conditional is None:
+        return contradiction_column_payload(column, decision_receipt=receipt)
+    if not package_instance(conditional, ConditionalDecisionReceipt):
+        raise ValueError("a conditional contradiction record without its ConditionalDecisionReceipt")
+    return contradiction_column_payload(column, decision_receipt=receipt, conditional_receipt=conditional)
+
+
 def _unknown_recovery_backlog(r: Any, _o: OutputOptions) -> Any:
     from scripts.function_tracer_pcode.checker.unknown_reason import recovery_backlog_source
 
@@ -795,6 +823,8 @@ RESULT_FIELDS: Tuple[OutputField, ...] = (
     ),
     # Issue #344: the NOT_EQ proof contract record of every NOT_EQ (main or conditional)
     OutputField("not_eq_contract", _B, _function("not_eq_contract"), _INV),
+    # Issue #344 (E5 PR-B): the classification of an EQ / concrete NOT_EQ pair, per lane
+    OutputField("contradiction_records", _B, _function("contradiction_records"), _INV),
     OutputField("c_active_base", _B, _attribute("canonical_c_active_base"), _INV),
     OutputField("q_open_base", _B, _attribute("canonical_q_open_base"), _INV),
     OutputField("constrained_fragments", _A, _attribute("constrained_fragments"), _LIMIT),

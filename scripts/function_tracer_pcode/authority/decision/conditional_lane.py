@@ -912,6 +912,17 @@ def run_production_conditional_lane(
             result, receipt, finalization.obligation_scope,
             concrete_evidence=concrete.evidence if concrete_decisive else None,
         )
+        if finalization.contradiction is not None:
+            # Issue #344: the classification as a column joined to the receipt (the
+            # diagnostic above may be truncated; a B2 / C UNKNOWN is traced by this)
+            from scripts.function_tracer_pcode.authority.decision.production_cutover import (
+                attach_contradiction_record,
+            )
+
+            attach_contradiction_record(
+                result, lane="CONDITIONAL", applied=finalization.contradiction_applied,
+                classification=finalization.contradiction,
+            )
         # Issue #344 (E5): the external-callee artifact the column rests on, for the
         # NOT_EQ contract record (read after the lane; never a decision input)
         result._conditional_external_artifact = external

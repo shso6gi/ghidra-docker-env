@@ -52,12 +52,12 @@ from scripts.function_tracer_pcode.authority.contracts import authority_digest
 from scripts.function_tracer_pcode.authority.decision.not_eq_contract import (
     NOT_EQ_CONTRACT_VERSION,
     PROMOTION_REQUIRED_CONDITIONS,
-    RESIDUAL_ASSUMPTION_COVERAGE,
     ConditionState,
     ContractFamily,
     NotEqContractCondition,
     assess_conditions,
     concrete_inputs,
+    residual_coverage,
 )
 
 PROMOTION_AUTHORITY_SCHEMA = "concrete-promotion-authority-v1"
@@ -89,6 +89,12 @@ class PromotionRefusal(str, Enum):
     BASIS_UNREADABLE = "BASIS_UNREADABLE"
     #: the judgment or the derivation of its inputs failed (contained)
     PROMOTION_JUDGMENT_FAILED = "promotion_judgment_failed"
+    #: the main contract record of the promoted evidence could not be built (checked
+    #: before the decision: the record written after it is the same function of the
+    #: same inputs, so a NOT_EQ is never issued without a contract record it can carry)
+    CONTRACT_RECORD_UNBUILDABLE = "CONTRACT_RECORD_UNBUILDABLE"
+    #: that contract column would exceed ``NOT_EQ_CONTRACT_MAX_BYTES``
+    CONTRACT_RECORD_OVER_BOUND = "CONTRACT_RECORD_OVER_BOUND"
 
 
 @dataclass(frozen=True)
@@ -146,12 +152,12 @@ def judge_main_promotion(
                 states[condition] = ConditionState(item["state"])
         except (KeyError, TypeError, ValueError):
             return PromotionJudgment(PromotionState.REFUSED, PromotionRefusal.BASIS_UNREADABLE)
-        uncovered = sorted(
-            str(kind) for kind in residual_assumptions if str(kind) not in RESIDUAL_ASSUMPTION_COVERAGE
-        )
+        # the residual assumptions against the version's own coverage table: a kind
+        # covered by nothing the version requires is uncovered (fail closed under D16)
+        uncovered, unestablished = residual_coverage(contract_version, residual_assumptions, states)
         if uncovered:
             return PromotionJudgment(
-                PromotionState.REFUSED, PromotionRefusal.UNCOVERED_RESIDUAL_ASSUMPTION, tuple(uncovered),
+                PromotionState.REFUSED, PromotionRefusal.UNCOVERED_RESIDUAL_ASSUMPTION, uncovered,
             )
         missing = tuple(sorted(
             condition.value for condition in required
@@ -159,6 +165,12 @@ def judge_main_promotion(
         ))
         if missing:
             return PromotionJudgment(PromotionState.REFUSED, PromotionRefusal.CONDITIONS_UNESTABLISHED, missing)
+        if unestablished:
+            # unreachable while every covering condition is required (checked above);
+            # kept so the coverage is judged by itself, not through the requirement set
+            return PromotionJudgment(
+                PromotionState.REFUSED, PromotionRefusal.CONDITIONS_UNESTABLISHED, unestablished,
+            )
         return PromotionJudgment(PromotionState.PROMOTED)
     except (KeyError, TypeError, ValueError, AttributeError):
         return PromotionJudgment(PromotionState.REFUSED, PromotionRefusal.PROMOTION_JUDGMENT_FAILED)
@@ -329,14 +341,78 @@ def _derive(
     body["sparing_declarations"] = sparing
     body["eq_side_present"] = eq_side
     body["basis"] = {"inputs": inputs, "conditions": conditions}
-    body["judgment"] = judge_main_promotion(
+    judgment = judge_main_promotion(
         setting=setting,
         contract_version=NOT_EQ_CONTRACT_VERSION,
         family=inputs["family"],
         conditions=conditions,
         residual_assumptions=inputs["residual_assumptions"],
-    ).to_json()
+    )
+    if judgment.state is PromotionState.PROMOTED:
+        refusal = contract_record_preflight(
+            inputs=inputs, manifest=manifest, result_occurrence_id=projection.result_occurrence_id,
+        )
+        if refusal is not None:
+            judgment = PromotionJudgment(PromotionState.REFUSED, refusal)
+    body["judgment"] = judgment.to_json()
     return _seal(body)
+
+
+#: The width of every digest the contract record binds (sha256 hex).
+_DIGEST_WIDTH = 64
+
+
+def contract_record_preflight(
+    *, inputs: Mapping[str, Any], manifest: Mapping[str, Any], result_occurrence_id: str,
+) -> Optional[PromotionRefusal]:
+    """Whether the main contract record of a promoted evidence can be built and fits.
+
+    Run before the decision, on the inputs the authority records.  The digests the
+    record binds after the decision (decision receipt, evidence receipt, this
+    authority) are not known yet and are not inputs of any check the record makes;
+    each is a sha256 of the same width, so the record is built here with fixed-width
+    stand-ins and has, after the decision, the same validity and the same encoded
+    size.  ``None`` when it fits; otherwise the refusal (no NOT_EQ is issued).
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import (
+        NOT_EQ_CONTRACT_MAX_BYTES,
+        ContractLane,
+        build_column,
+        build_record,
+        encoded_size,
+    )
+
+    stand_in = "0" * _DIGEST_WIDTH
+    try:
+        record = build_record(
+            lane=ContractLane.UNCONDITIONAL,
+            inputs=inputs,
+            binding={
+                "result_occurrence_id": result_occurrence_id,
+                "decision_receipt_digest": stand_in,
+                "conditional_receipt_digest": None,
+                "evidence_receipt_digest": stand_in,
+                "proof_artifact_digest": None,
+                "formula_digest": None,
+                "model_digest": None,
+                "evidence_record_digest": inputs["evidence_record_digest"],
+            },
+            manifest=manifest,
+            promotion={
+                "setting": PromotionSetting.ON.value,
+                "judgment": PromotionState.PROMOTED.value,
+                "refusal": None,
+                "missing": [],
+                "authority_digest": stand_in,
+            },
+        )
+        column = build_column(result_occurrence_id=result_occurrence_id, manifest=manifest, records=[record])
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        return PromotionRefusal.CONTRACT_RECORD_UNBUILDABLE
+    if encoded_size(column.to_json()) > NOT_EQ_CONTRACT_MAX_BYTES:
+        return PromotionRefusal.CONTRACT_RECORD_OVER_BOUND
+    return None
 
 
 def build_promotion_authority(
@@ -484,6 +560,7 @@ __all__ = [
     "PromotionState",
     "build_promotion_authority",
     "concrete_evidence_events",
+    "contract_record_preflight",
     "contract_promotion_field",
     "eq_side_in_stream",
     "evidence_object",

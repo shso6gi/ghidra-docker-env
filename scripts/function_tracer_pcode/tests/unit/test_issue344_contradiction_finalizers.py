@@ -248,11 +248,18 @@ def test_a_failure_to_classify_is_c():
 
 def test_production_facts_classify_c_in_contract_v1():
     """The input-domain check has no evaluator and R_V = 0: every production pair is C."""
-    checks = evaluate_checks(EqSideFacts(manifest=MANIFEST), concrete_evidence=_evidence(), concrete_manifest=MANIFEST)
+    # what the conditional lane knows of its EQ side: the manifest and the assumption kinds
+    checks = evaluate_checks(
+        EqSideFacts(manifest=MANIFEST, assumption_kinds=("EXTERNAL_CALLEE_SPEC",)),
+        concrete_evidence=_evidence(), concrete_manifest=MANIFEST,
+    )
     verdicts = {result.check: result.verdict for result in checks}
-    assert verdicts[ContradictionCheck.SEMANTICS] is CheckVerdict.COMPATIBLE
+    # no program identity of the EQ side: the semantics are not shown the same
+    assert verdicts[ContradictionCheck.SEMANTICS] is CheckVerdict.NOT_EVALUABLE
+    assert verdicts[ContradictionCheck.INPUT_CORRESPONDENCE] is CheckVerdict.NOT_EVALUABLE
     assert verdicts[ContradictionCheck.INPUT_DOMAIN] is CheckVerdict.NOT_EVALUABLE
     assert verdicts[ContradictionCheck.OBSERVATION] is CheckVerdict.NOT_EVALUABLE
+    assert verdicts[ContradictionCheck.ASSUMPTIONS] is CheckVerdict.NOT_EVALUABLE
     assert classify_contradiction(checks).klass is ContradictionClass.C
 
 

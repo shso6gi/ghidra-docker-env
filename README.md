@@ -532,15 +532,27 @@ with it on needs the plan v2.3 §3.2 start conditions and the user's approval, a
 promotion is E7. With it on (CLI / recorded replay / unit only), the record R left in the sealed
 stream is judged after the seal and before the decision: it becomes a `CONCRETE_COUNTEREXAMPLE`
 receipt only when every condition the contract version requires is `ESTABLISHED` (the one
-requirement set, `PROMOTION_REQUIRED_CONDITIONS`) and every residual assumption is covered
-(`RESIDUAL_ASSUMPTION_COVERAGE`); no current production input meets them, and a failure is a
-refusal. A promoted receipt is an adoption candidate; the main lane's scope decides whether it
-is decisive (a row spared only by a declaration admitted for the conditional lane blocks it).
-The canonical bundle carries the judgment (`concrete_promotion_authority`, only on) and its
-replay derives it again; the R event keeps no `decision_effect`. An EQ closure and a concrete
-NOT_EQ in one lane are classified (`authority/decision/contradiction.py`: A ERROR, B1 the EQ
-stands, B2 / C UNKNOWN, any check not evaluable or premise unregistered is C); off, the
-conditional lane records the class and keeps ERROR. `NO_EQ_SIDE_EVIDENCE` is required, so in
+requirement set, `PROMOTION_REQUIRED_CONDITIONS`), every residual assumption is covered by
+conditions that version requires and that are established (the version's own table,
+`RESIDUAL_ASSUMPTION_COVERAGE_BY_VERSION`; a requirement set that drops a covering condition
+leaves the assumption uncovered), and the main contract record it would need can be built and
+fits its bound (checked before the decision with fixed-width stand-ins for the digests that do
+not exist yet); no current production input meets them, and a failure is a refusal. If a
+promoted NOT_EQ's record still cannot be attached after the decision, the receipt is superseded
+by a durable ERROR (`PROMOTED_CONCRETE_CONTRACT_UNATTACHED`). A promoted receipt is an adoption
+candidate; the main lane's scope decides whether it is decisive (a row spared only by a
+declaration admitted for the conditional lane blocks it). The canonical bundle carries the
+judgment (`concrete_promotion_authority`, only on) and its replay derives it again; the R event
+keeps no `decision_effect`. An EQ closure and a concrete NOT_EQ in one lane are classified
+(`authority/decision/contradiction.py`: A ERROR, B1 the EQ stands, B2 / C UNKNOWN, any check not
+evaluable or premise unregistered is C). A check is compatible only when it is shown from facts
+of each side's own (the EQ proof's manifest and programs, the difference inside the bits the EQ
+proof compares and the verified bits at the same location, no unshared premise); contract v1 has
+no evaluator of the input relation or the EQ premises at the concrete input, so every production
+pair is C. Off, the conditional lane records the class and keeps ERROR. The class is a typed
+record, not a lifecycle reason: the `contradiction_records` column (one per lane, joined to that
+lane's receipt, whose input commits to its digest) is what traces a B2 / C UNKNOWN without an
+active cause, and the evaluation report re-reads it. `NO_EQ_SIDE_EVIDENCE` is required, so in
 the main lane a promoted receipt never meets an EQ closure under contract v1.
 
 ### Measurement subset

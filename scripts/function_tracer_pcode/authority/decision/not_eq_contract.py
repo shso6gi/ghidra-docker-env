@@ -236,6 +236,46 @@ RESIDUAL_ASSUMPTION_COVERAGE: Mapping[str, FrozenSet[NotEqContractCondition]] = 
     "INPUT_SOURCE_VALIDITY": frozenset({NotEqContractCondition.INPUT_SOURCE_VALID}),
 }
 
+#: The coverage table of each contract version (Issue #344 PR-B).  A version has its
+#: own table next to its requirement set, so a change of the requirement set (D16, a
+#: new version) is judged against the coverage that version declares: a residual
+#: assumption whose covering conditions are not all required by the version is
+#: uncovered (``residual_coverage``), never silently dropped.
+RESIDUAL_ASSUMPTION_COVERAGE_BY_VERSION: Mapping[str, Mapping[str, FrozenSet[NotEqContractCondition]]] = {
+    NOT_EQ_CONTRACT_VERSION: RESIDUAL_ASSUMPTION_COVERAGE,
+}
+
+
+def residual_coverage(
+    version: Any, residual_assumptions: Any, states: Mapping[NotEqContractCondition, "ConditionState"],
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """``(uncovered, unestablished)`` of a record's residual assumptions under ``version``.
+
+    ``uncovered`` -- a kind the version's table does not list, lists with no covering
+    condition, or covers with a condition the version does not require (also every
+    kind, as ``*``, when the version has no table or no requirement set);
+    ``unestablished`` -- ``kind:CONDITION`` for each covering condition not
+    ``ESTABLISHED``.  Both empty is the only state in which the residual assumptions
+    are covered; anything else refuses promotion.
+    """
+
+    table = RESIDUAL_ASSUMPTION_COVERAGE_BY_VERSION.get(version)
+    required = PROMOTION_REQUIRED_CONDITIONS.get(version)
+    kinds = sorted({str(kind) for kind in residual_assumptions})
+    if table is None or required is None:
+        return tuple(kinds) or ("*",), ()
+    uncovered, unestablished = [], []
+    for kind in kinds:
+        covering = table.get(kind)
+        if not covering or not covering <= required:
+            uncovered.append(kind)
+            continue
+        unestablished += [
+            f"{kind}:{condition.value}" for condition in sorted(covering, key=lambda c: c.value)
+            if states.get(condition) is not ConditionState.ESTABLISHED
+        ]
+    return tuple(uncovered), tuple(unestablished)
+
 #: The value classes a contract version covers (v1: INT; FP waits on #317).
 ADMITTED_VALUE_CLASSES: FrozenSet[str] = frozenset({"INT"})
 
@@ -748,6 +788,12 @@ def _validate_promotion(record: Mapping[str, Any], family: "ContractFamily") -> 
             states.get(condition.value) != ConditionState.ESTABLISHED.value for condition in required
         ):
             raise ValueError("a PROMOTED NOT_EQ contract record establishes every required condition")
+        typed = {NotEqContractCondition(name): ConditionState(state) for name, state in states.items()}
+        uncovered, unestablished = residual_coverage(
+            record["version"], record["inputs"].get("residual_assumptions") or (), typed,
+        )
+        if uncovered or unestablished:
+            raise ValueError("a PROMOTED NOT_EQ contract record covers every residual assumption")
 
 
 _RECORD_KEYS = frozenset({
@@ -820,6 +866,8 @@ def validate_column(payload: Any) -> None:
 __all__ = [
     "ADMITTED_VALUE_CLASSES",
     "RESIDUAL_ASSUMPTION_COVERAGE",
+    "RESIDUAL_ASSUMPTION_COVERAGE_BY_VERSION",
+    "residual_coverage",
     "BINDING_KEYS",
     "ConditionBasis",
     "ConditionState",

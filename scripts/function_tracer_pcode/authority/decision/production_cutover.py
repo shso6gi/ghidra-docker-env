@@ -134,6 +134,37 @@ def attach_conditional_decision(
     return result
 
 
+def attach_contradiction_record(result: Any, *, lane: Any, applied: bool, classification: Any) -> Any:
+    """Install the record of one lane's EQ / concrete classification (Issue #344, E5 PR-B).
+
+    Joined to the receipt of that lane already on ``result`` (main: the
+    ``DecisionReceipt``; conditional: the ``ConditionalDecisionReceipt``), at most
+    one per lane.  A decision without an active cause (class B2 / C) is traced by it.
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.contradiction import (
+        ContradictionColumn,
+        ContradictionLane,
+        contradiction_column_payload,
+        contradiction_record,
+    )
+
+    lane = ContradictionLane(lane)
+    receipt = (
+        result.decision_receipt if lane is ContradictionLane.UNCONDITIONAL
+        else result.conditional_decision_receipt
+    )
+    record = contradiction_record(lane=lane, applied=applied, receipt=receipt, classification=classification)
+    current = getattr(result, "contradiction_records", None)
+    column = ContradictionColumn((record,)) if current is None else current.with_record(record)
+    contradiction_column_payload(
+        column, decision_receipt=result.decision_receipt,
+        conditional_receipt=getattr(result, "conditional_decision_receipt", None),
+    )
+    result.contradiction_records = column
+    return result
+
+
 def conditional_outcome_from_payload(payload: Mapping[str, Any]) -> Outcome | None:
     """Validate a serialized conditional column; ``None`` when there is none.
 

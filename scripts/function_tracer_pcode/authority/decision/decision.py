@@ -272,6 +272,10 @@ class DecisionFinalization:
 
     receipt: "DecisionReceipt"
     obligation_scope: ObligationScopeRecord
+    #: Issue #344 (E5 PR-B): the classification the receipt applied (an EQ_CLOSURE /
+    #: concrete pair), ``None`` otherwise; recorded next to the receipt
+    #: (``contradiction.ContradictionRecord``) so a B2 / C UNKNOWN names why
+    contradiction: Any = None
 
 
 def finalize_decision(authority: FinalizationAuthority) -> DecisionReceipt:
@@ -472,4 +476,4 @@ def finalize_decision_with_scope(authority: FinalizationAuthority) -> DecisionFi
         _factory_token=_DECISION_RECEIPT_FACTORY_TOKEN,
     )
     receipt.validate()
-    return DecisionFinalization(receipt, scope)
+    return DecisionFinalization(receipt, scope, classification if contradiction_applied else None)

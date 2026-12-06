@@ -42,6 +42,10 @@ class CandidateDecisionProjection:
     #: pair / projection digest, and the receipt commits to it whenever it can
     #: differ from the plain decision_effect rule (``bound_to_receipt``).
     obligation_scope: Any = None
+    #: Issue #344 (E5 PR-B): the classification the decision applied to an
+    #: EQ_CLOSURE / concrete pair (``None`` otherwise).  Not part of
+    #: ``projection_digest``: the receipt commits to its digest.
+    contradiction: Any = None
 
     def __init__(
         self,
@@ -59,6 +63,7 @@ class CandidateDecisionProjection:
         projection_digest,
         *,
         obligation_scope=None,
+        contradiction=None,
         _factory_token=None,
     ):
         if _factory_token is not _CANDIDATE_PROJECTION_FACTORY_TOKEN:
@@ -76,6 +81,7 @@ class CandidateDecisionProjection:
         object.__setattr__(self, "cli_batch_projection", canonical_value(cli_batch_projection))
         object.__setattr__(self, "projection_digest", projection_digest)
         object.__setattr__(self, "obligation_scope", obligation_scope)
+        object.__setattr__(self, "contradiction", contradiction)
 
     def validate(self) -> None:
         self.decision_receipt.validate()
@@ -130,6 +136,13 @@ class CandidateDecisionProjection:
             != self.decision_receipt.lifecycle_projection_digest
         ):
             raise ValueError("candidate obligation scope does not join its DecisionReceipt")
+        if self.contradiction is not None:
+            from scripts.function_tracer_pcode.authority.decision.contradiction import (
+                ContradictionClassification,
+            )
+
+            if type(self.contradiction) is not ContradictionClassification:
+                raise ValueError("candidate contradiction is an exact ContradictionClassification")
 
 
 def build_candidate_projection(
@@ -270,6 +283,7 @@ def build_candidate_projection(
         cli,
         authority_digest(values),
         obligation_scope=finalization.obligation_scope,
+        contradiction=finalization.contradiction,
         _factory_token=_CANDIDATE_PROJECTION_FACTORY_TOKEN,
     )
     candidate.validate()
