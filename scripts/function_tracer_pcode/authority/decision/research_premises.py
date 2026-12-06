@@ -12,10 +12,16 @@ only under the same premises.
   version constant; premise statements without an owning module (the
   allowed-difference rule, the input domain, D11) are versioned here, and a
   change to the statement must change the version.
-* The Ghidra version is read from the running application once per process
-  (``unavailable`` without a JVM: unit tests).
-* The manifest is **recorded**, not yet bound into the execution identity: E6
-  (identity v7) binds it.  Nothing here is a decision input.
+* The Ghidra version is the installed one, read from its
+  ``application.properties`` without a JVM (``config.settings.installed_ghidra_version``,
+  Issue #348), so the runner and every pair child read the same value before
+  anything starts, and no read can be cached before the JVM exists.  The running
+  JVM's version (``jvm_ghidra_version``) is only compared against it
+  (``authority.decision.decision_contract``); a pair whose JVM differs produces
+  no result.  ``unavailable`` without an installation (unit tests).
+* The manifest is a component of the decision contract, which the execution
+  identity (analysis config v7, the execution binding) carries (Issue #348).
+  Nothing here is a decision input.
 
 What belongs here and what does not (the responsibility split):
 
@@ -48,7 +54,10 @@ FP_COMPARISON_CONTRACT_VERSION = "fp-comparison-d11-v1"  # D11: bit comparison, 
 OBSERVED_BEHAVIOUR_VERSION = "observed-return-value-v1"  # v2 §3.1: the return value of a normal return only
 
 
-def _ghidra_version() -> str:
+def jvm_ghidra_version() -> str:
+    """The version of the Ghidra application running in this process's JVM
+    (``unavailable`` without a started JVM).  Compared, never recorded as the
+    manifest's component."""
     try:
         import jpype  # noqa: F401
     except ImportError:
@@ -209,9 +218,12 @@ def manifest_consistency(
 
 @lru_cache(maxsize=1)
 def production_research_premise_manifest() -> ResearchPremiseManifest:
-    """The manifest of this process (the Ghidra version is read once)."""
+    """The manifest of this process: the installed Ghidra version (read without a
+    JVM, so caching it cannot freeze an ``unavailable`` read before the JVM starts)."""
 
-    return build_research_premise_manifest(ghidra_version=_ghidra_version())
+    from scripts.function_tracer_pcode.config.settings import installed_ghidra_version
+
+    return build_research_premise_manifest(ghidra_version=installed_ghidra_version())
 
 
 def manifest_component_names() -> Tuple[str, ...]:
@@ -228,6 +240,7 @@ __all__ = [
     "UNAVAILABLE",
     "ResearchPremiseManifest",
     "build_research_premise_manifest",
+    "jvm_ghidra_version",
     "manifest_consistency",
     "manifest_digest",
     "manifest_component_names",

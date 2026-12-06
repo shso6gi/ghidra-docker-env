@@ -277,19 +277,15 @@ def environment_lines(repo_root: Path) -> List[str]:
     of one evaluation.  A value that cannot be observed is recorded as
     ``unavailable`` -- recorded, never guessed -- and still has to agree.
     """
-    from scripts.function_tracer_pcode.config.settings import discover_runtime_environment
+    from scripts.function_tracer_pcode.config.settings import (
+        discover_runtime_environment,
+        installed_ghidra_version,
+    )
 
     runtime = discover_runtime_environment(repo_root=Path(repo_root))
-    ghidra = UNAVAILABLE
-    if runtime.ghidra_install_dir:
-        try:
-            for line in (
-                Path(runtime.ghidra_install_dir) / "Ghidra" / "application.properties"
-            ).read_text(encoding="utf-8").splitlines():
-                if line.startswith("application.version="):
-                    ghidra = _one_line(line.split("=", 1)[1])
-        except (OSError, UnicodeError):
-            pass
+    # Issue #348: the one reader of the installed Ghidra version (the research
+    # premise manifest reads the same value, and the pair child compares its JVM to it)
+    ghidra = installed_ghidra_version(runtime)
     java = str(Path(runtime.java_home) / "bin" / "java") if runtime.java_home else "java"
     rows = {
         "environment_fingerprint": os.environ.get(ENVIRONMENT_FINGERPRINT_ENV) or "unrecorded",

@@ -122,6 +122,40 @@ def discover_runtime_environment(
     )
 
 
+#: The value of a version that could not be read (never guessed).
+GHIDRA_VERSION_UNAVAILABLE = "unavailable"
+
+
+def installed_ghidra_version(
+    runtime_env: Optional[RuntimeEnvironment] = None,
+) -> str:
+    """The version of the Ghidra installation this process would run (Issue #348).
+
+    Read from ``Ghidra/application.properties`` (``application.version``) of the
+    discovered installation, without a JVM, so the runner and every pair child
+    read it the same way before anything starts.  ``unavailable`` when there is
+    no installation or the file cannot be read.  The JVM's own
+    ``Application.getApplicationVersion()`` is only compared against this value
+    (``authority.decision.decision_contract``).
+    """
+
+    runtime = runtime_env if runtime_env is not None else discover_runtime_environment()
+    if not runtime.ghidra_install_dir:
+        return GHIDRA_VERSION_UNAVAILABLE
+    try:
+        lines = (
+            Path(runtime.ghidra_install_dir) / "Ghidra" / "application.properties"
+        ).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return GHIDRA_VERSION_UNAVAILABLE
+    for line in lines:
+        if line.startswith("application.version="):
+            value = line.split("=", 1)[1].strip()
+            if value and "\n" not in value and "\r" not in value:
+                return value
+    return GHIDRA_VERSION_UNAVAILABLE
+
+
 def apply_runtime_environment(
     runtime_env: Optional[RuntimeEnvironment] = None,
     environ: Optional[MutableMapping[str, str]] = None,
