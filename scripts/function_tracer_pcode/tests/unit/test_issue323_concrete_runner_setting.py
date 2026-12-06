@@ -137,8 +137,7 @@ def test_every_registered_stage_round_trips():
 
 
 def test_the_module_cli_prints_the_values_then_the_arguments(capsys):
-    # ``--require-contract 0``: this test does not depend on a Ghidra installation
-    assert policy.main(["resolve", "--analysis-timeout-enabled", "1", "--require-contract", "0"]) == 0
+    assert policy.main(["resolve", "--analysis-timeout-enabled", "1"]) == 0
     out = capsys.readouterr().out.splitlines()
 
     assert out[: len(policy.MANIFEST_KEYS)] == [
@@ -343,8 +342,6 @@ def _run_pair_argv(tmp_path: Path, runner: str, timeout: str, stages: str = "") 
                 % out_dir)
     resolve = (
         f'source "{COMMON}"\n'
-        # Issue #348: no Ghidra is needed here (the contract is recorded as unavailable)
-        f'DRY_RUN=1\n'
         f'ANALYSIS_TIMEOUT="{timeout}"\n'
         f'EQBENCH_CONCRETE_STAGES="{stages}"\n'
         f'validation_resolve_analysis_timeout_policy "{sys.executable}" "" "{REPO_ROOT}" || true\n'

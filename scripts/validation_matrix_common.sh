@@ -99,10 +99,6 @@ validation_resolve_concrete_policy() {
         echo "Error: resolve the analysis timeout policy before the concrete policy" >&2
         return 1
     fi
-    # Issue #348: a run that analyses pairs needs the decision contract (the installed
-    # Ghidra version); a dry run records it as unavailable instead.
-    local require_contract=1
-    [[ "${DRY_RUN:-0}" == "1" ]] && require_contract=0
     local output
     output="$(
         cd "$repo_root" &&
@@ -111,8 +107,7 @@ validation_resolve_concrete_policy() {
             --stages "${EQBENCH_CONCRETE_STAGES-}" \
             --budget "${EQBENCH_CONCRETE_BUDGET-}" \
             --main-promotion "${EQBENCH_CONCRETE_MAIN_PROMOTION-}" \
-            --analysis-timeout-enabled "$ANALYSIS_TIMEOUT_ENABLED" \
-            --require-contract "$require_contract"
+            --analysis-timeout-enabled "$ANALYSIS_TIMEOUT_ENABLED"
     )" || return 1
     CONCRETE_MANIFEST_LINES="$(printf '%s\n' "$output" | grep -v '^cli_arg=')"
     CONCRETE_CLI_ARGS=()
@@ -141,20 +136,6 @@ validation_resolve_concrete_policy() {
     if [[ ! "$CONCRETE_EXECUTION_BINDING_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
         echo "Error: the concrete policy printed no execution binding" >&2
         return 1
-    fi
-    # Issue #348: before any pair, the running Ghidra must be the installed one the
-    # decision contract names (a child whose JVM differs would refuse every pair).
-    if [[ "$require_contract" == "1" ]]; then
-        local runtime_check
-        if ! runtime_check="$(
-            cd "$repo_root" &&
-            "$python_bin" -B -m scripts.function_tracer_pcode.authority.decision.decision_contract \
-                --check-runtime 2>&1
-        )"; then
-            printf '%s\n' "$runtime_check" | grep -v '^Picked up JAVA_TOOL_OPTIONS' >&2
-            echo "Error: the running Ghidra is not the installed one; no pair is started" >&2
-            return 1
-        fi
     fi
 }
 

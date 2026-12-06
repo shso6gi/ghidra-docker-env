@@ -22,7 +22,8 @@ them in **one** descriptor, so the execution identity binds them as a unit:
 The descriptor is built the same way by the runner (before any pair, without a
 JVM) and by each pair child (before its analysis): the installed Ghidra version
 is read from ``application.properties`` (``config.settings.installed_ghidra_version``).
-The running JVM's version is only compared against it (``ghidra_runtime_check``).
+The running JVM's version is only compared against it (``ghidra_runtime_check``), by
+the pair child once its JVM runs (``cli.commands.equivalence._check_running_ghidra``).
 
 ``identity_binding_protocol`` names how far the binding of this descriptor to a
 pair's result is verified: ``pair-binding-v1`` -- the child and the classifier
@@ -268,48 +269,18 @@ def ghidra_runtime_check(installed: str, running: Optional[str]) -> str:
 
 
 def _main(argv: Optional[list] = None) -> int:
-    """``--print`` the descriptor as JSON; ``--check-runtime`` starts a JVM and
-    exits 0 only when its version is the installed one (the runner's preflight)."""
+    """``--print`` the descriptor of this installation as JSON."""
 
     import argparse
     import json
-    import sys
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--print", action="store_true")
-    parser.add_argument("--check-runtime", action="store_true")
     args = parser.parse_args(argv)
-    contract = production_decision_contract()
-    if args.print:
-        print(json.dumps(contract.to_json(), sort_keys=True))
-        return 0
-    if args.check_runtime:
-        from scripts.function_tracer_pcode.authority.decision.research_premises import jvm_ghidra_version
-        from scripts.function_tracer_pcode.config.settings import (
-            apply_runtime_environment,
-            installed_ghidra_version,
-        )
-        from scripts.function_tracer_pcode.ghidra.pyghidra_support import (
-            load_pyghidra,
-            start_headless_pyghidra,
-        )
-        from pathlib import Path
-
-        runtime = apply_runtime_environment()
-        installed = installed_ghidra_version(runtime)
-        start_headless_pyghidra(
-            load_pyghidra(),
-            install_dir=Path(runtime.ghidra_install_dir) if runtime.ghidra_install_dir else None,
-        )
-        running = jvm_ghidra_version()
-        state = ghidra_runtime_check(installed, running)
-        print(f"ghidra_installed={installed}\nghidra_running={running}\nghidra_runtime_check={state}")
-        if state != GHIDRA_RUNTIME_MATCH:
-            print(f"Error: the running Ghidra ({running}) is not the installed one ({installed})", file=sys.stderr)
-            return 1
-        return 0
-    parser.error("one operation is required")
-    return 2
+    if not args.print:
+        parser.error("one operation is required")
+    print(json.dumps(production_decision_contract().to_json(), sort_keys=True))
+    return 0
 
 
 __all__ = [

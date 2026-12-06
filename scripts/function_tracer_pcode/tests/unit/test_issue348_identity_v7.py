@@ -606,7 +606,7 @@ def test_a_v6_tree_is_not_resumed_by_a_v7_run(tmp_path, monkeypatch):
 
 
 def test_the_runner_prints_the_v7_fields_and_the_childs_arguments(capsys):
-    assert rcp.main(["resolve", "--analysis-timeout-enabled", "1", "--require-contract", "0"]) == 0
+    assert rcp.main(["resolve", "--analysis-timeout-enabled", "1"]) == 0
     lines = capsys.readouterr().out.splitlines()
     keys = {line.split("=", 1)[0] for line in lines if not line.startswith("cli_arg=")}
     assert set(rcp.IDENTITY_KEYS) <= keys and rcp.KEY_MAIN_PROMOTION in keys
@@ -615,17 +615,20 @@ def test_the_runner_prints_the_v7_fields_and_the_childs_arguments(capsys):
     assert args[-2] == "--concrete-execution-binding"
 
 
-def test_a_real_run_refuses_an_unreadable_contract(capsys, monkeypatch):
+def test_an_unreadable_contract_is_recorded_and_warned(capsys, monkeypatch):
+    """The runner records that it could not read the contract; it does not decide the run:
+    the pair children check their own binding and end without a result on a mismatch."""
     monkeypatch.setattr(dc, "production_decision_contract",
                         lambda: dc.build_decision_contract(ghidra_version="unavailable"))
-    assert rcp.main(["resolve", "--analysis-timeout-enabled", "1", "--require-contract", "1"]) == 1
-    assert "decision contract cannot be read" in capsys.readouterr().err
-    assert rcp.main(["resolve", "--analysis-timeout-enabled", "1", "--require-contract", "0"]) == 0
+    assert rcp.main(["resolve", "--analysis-timeout-enabled", "1"]) == 0
+    captured = capsys.readouterr()
+    assert "concrete_decision_contract_available=0" in captured.out
+    assert "decision contract cannot be read here" in captured.err
 
 
 def test_the_runner_still_refuses_promotion_on_and_says_why(capsys):
     assert rcp.main([
-        "resolve", "--analysis-timeout-enabled", "1", "--main-promotion", "on", "--require-contract", "0",
+        "resolve", "--analysis-timeout-enabled", "1", "--main-promotion", "on",
     ]) == 1
     err = capsys.readouterr().err
     assert "refused before any pair runs" in err

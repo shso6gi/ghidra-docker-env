@@ -31,8 +31,10 @@ Issue #348（E6、identity v7）: 実効の段の計画（`concrete.stage_plan`:
 （`authority.decision.decision_contract`）を `identity_fields` で run manifest に書き、
 analysis config v7 がそれを読む。pair の子には、計画の引数・昇格の設定と、それらから作った
 execution binding の digest（`--concrete-execution-binding`）を渡す。子は自分で binding を
-作り直して照合し、分類器は署名する pair target の binding と照合する。記述子が読めない
-（Ghidra の版が読めない）とき、実 run（``--require-contract 1``）は pair の前に exit 1。
+作り直して照合し、分類器は署名する pair target の binding と照合する。runner が記述子を読めない
+（install の Ghidra の版が読めない）ときは ``concrete_decision_contract_available=0`` と記録して
+警告する。その binding で起動された子は、自分の binding と一致しないので結果を出さずに終わる
+（照合の正本は子と分類器。runner はそれを先取りしない）。
 
 結果の契約の宣言（`result_contract_fields`、Issue #344）: この code が NOT_EQ に書く契約記録の版を、
 pair を始める **前に** run manifest へ書く（``result_contract_not_eq``）。評価レポートは、結果の中身
@@ -349,11 +351,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--analysis-timeout-enabled", required=True, choices=("0", "1"),
         help="the resolved analysis_timeout_enabled of runner_timeout_policy",
     )
-    resolve.add_argument(
-        "--require-contract", choices=("0", "1"), default="1",
-        help="1 (a run that analyses pairs): refuse when the decision contract cannot be "
-             "read; 0 (a dry run): record it as unavailable",
-    )
     return parser
 
 
@@ -370,15 +367,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     identity = resolve_runner_concrete_identity(policy, promotion)
-    if args.require_contract == "1" and not identity.contract.available:
-        print(
-            "Error: the concrete decision contract cannot be read (the installed Ghidra "
-            "version is unavailable), so the pairs' execution binding cannot be established",
-            file=sys.stderr,
-        )
-        return 1
     if warning:
         print(warning, file=sys.stderr)
+    if not identity.contract.available:
+        print(
+            f"Warning: the concrete decision contract cannot be read here (the installed Ghidra "
+            f"version is unavailable): recorded as {KEY_DECISION_CONTRACT_AVAILABLE}=0. A pair "
+            "child that reads another contract does not match this binding and ends without a result.",
+            file=sys.stderr,
+        )
     for key, value in policy.manifest_fields().items():
         print(f"{key}={value}")
     for key, value in result_contract_fields().items():
