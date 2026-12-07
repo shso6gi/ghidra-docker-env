@@ -177,6 +177,7 @@ def _main_concrete_record(result: Any, item: Mapping[str, Any], artifacts: "_Rec
 
 def _main_records(
     result: Any, candidate: Any, session: Any, eq_side: bool, manifest: Mapping[str, Any],
+    identity_binding: Optional[Mapping[str, Any]],
 ) -> List[Dict[str, Any]]:
     from scripts.function_tracer_pcode.authority.lifecycle.production_signals import committed_safe_counterexample
 
@@ -212,6 +213,7 @@ def _main_records(
                 m2=_m2_payload(formula, session, detail),
                 residual_assumptions=(),
                 eq_side_present=eq_side,
+                identity_binding=identity_binding,
             ),
             binding={
                 "result_occurrence_id": decision.result_occurrence_id,
@@ -231,6 +233,7 @@ def _main_records(
 
 def _conditional_records(
     result: Any, projection: Any, registry: Any, eq_side: bool, manifest: Mapping[str, Any],
+    identity_binding: Optional[Mapping[str, Any]],
 ) -> List[Dict[str, Any]]:
     scope = getattr(result, "conditional_obligation_scope", None)
     receipt = result.conditional_decision_receipt
@@ -267,6 +270,7 @@ def _conditional_records(
                     m2=m2,
                     residual_assumptions=(premise.kind.value for premise in artifact.assumption_set),
                     eq_side_present=eq_side,
+                    identity_binding=identity_binding,
                 ),
                 binding={
                     **binding,
@@ -299,6 +303,7 @@ def _conditional_records(
                     evidence_payload=payload,
                     sparing_declarations=sorted(set((r, tuple(sorted(l))) for r, l in sparing)),
                     eq_side_present=eq_side,
+                    identity_binding=identity_binding,
                 ),
                 binding={
                     **binding,
@@ -323,8 +328,13 @@ def build_not_eq_contract(
     session: Any,
     registry: Any = None,
     manifest: Any = None,
+    identity_binding: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Optional[NotEqContractColumn], Dict[str, Any]]:
-    """The column (``None`` when the pair has no NOT_EQ or the build failed) and a diagnostic."""
+    """The column (``None`` when the pair has no NOT_EQ or the build failed) and a diagnostic.
+
+    ``identity_binding`` is the binding fact of the result's own binding column
+    (Issue #348 PR-B; ``None`` when the pair ran with no binding), recorded in
+    every record."""
 
     from scripts.function_tracer_pcode.authority.decision.obligation_scope import production_guard_registry
     from scripts.function_tracer_pcode.authority.decision.research_premises import (
@@ -347,10 +357,10 @@ def build_not_eq_contract(
         eq_side = _eq_side_present(main_scope, conditional_scope)
         manifest_payload = manifest.to_json()
         if main_not_eq:
-            records = _main_records(result, candidate, session, eq_side, manifest_payload)
+            records = _main_records(result, candidate, session, eq_side, manifest_payload, identity_binding)
             lane = ContractLane.UNCONDITIONAL
         else:
-            records = _conditional_records(result, projection, registry, eq_side, manifest_payload)
+            records = _conditional_records(result, projection, registry, eq_side, manifest_payload, identity_binding)
             lane = ContractLane.CONDITIONAL
         if not records:
             raise ValueError(f"a {lane.value} NOT_EQ without an unblocked NOT_EQ evidence")

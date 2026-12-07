@@ -126,7 +126,7 @@ def test_unknown_version_family_or_condition_refuses_and_never_raises():
 def test_real_concrete_records_are_refused_with_their_missing_conditions(evidence_kw, must_miss):
     inputs = concrete_inputs(
         proof_kind="CONCRETE_COUNTEREXAMPLE", evidence_payload=_evidence(**evidence_kw),
-        sparing_declarations=[], eq_side_present=False,
+        sparing_declarations=[], eq_side_present=False, identity_binding=None,
     )
     judgment = _judge(assess_conditions(inputs, manifest=MANIFEST), residual=inputs["residual_assumptions"])
     assert judgment.state is PromotionState.REFUSED
@@ -137,7 +137,7 @@ def test_eq_side_evidence_or_a_conditional_only_declaration_refuses():
     for kw in ({"eq_side_present": True}, {"sparing_declarations": [[CONDITIONAL_ONLY_REASON, ["CONDITIONAL"]]]}):
         inputs = concrete_inputs(
             proof_kind="CONCRETE_COUNTEREXAMPLE", evidence_payload=_evidence(),
-            **{"sparing_declarations": [], "eq_side_present": False, **kw},
+            **{"sparing_declarations": [], "eq_side_present": False, "identity_binding": None, **kw},
         )
         missing = set(_judge(assess_conditions(inputs, manifest=MANIFEST)).missing)
         assert missing & {"NO_EQ_SIDE_EVIDENCE", "DECLARATIONS_ADMITTED_FOR_MAIN"}

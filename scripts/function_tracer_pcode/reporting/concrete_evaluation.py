@@ -165,6 +165,10 @@ class PairFacts:
     #: Issue #348: whether the log's result is the one the verified status signed
     #: (``None`` for a status that signs no child result, or that does not verify)
     payload_signed: Optional[bool] = None
+    #: Issue #348 PR-B: how the signed status ended (``pair_status_finalization``) and the
+    #: binding its signed target names (a claim unless the finalization is verified)
+    finalization: Optional[str] = None
+    target_binding: Optional[str] = None
     lane: Optional[str] = None
     lane_skipped: Optional[str] = None
     lane_external_proof_kind: Optional[str] = None
@@ -303,6 +307,8 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
         status_receipt_premise_kinds=receipt_kinds,
         result_occurrence_id=record.result_occurrence_id,
     )
+    facts.finalization = record.finalization
+    facts.target_binding = record.target_execution_binding_digest
     if ground_truth_manifest is not None and record.label == LABEL_NEQ:
         fact, _reason = ground_truth_manifest.lookup(record.sample_identity, record.function_name)
         facts.ground_truth = getattr(fact, "semantic_ground_truth", None) if fact is not None else None
@@ -1766,11 +1772,14 @@ def contract_join_problems(f: PairFacts, column: Mapping[str, Any], registry: An
                 evidence_payload=evidence,
                 sparing_declarations=_sparing_from_scope(scope, index, reason_of, registry),
                 eq_side_present=eq_side,
+                identity_binding=None,
             )
         except (KeyError, TypeError, ValueError):
             problems.append("join_concrete_inputs_unreadable")
             continue
-        if again != inputs:
+        # the binding fact is joined to its own sources apart (``identity_binding_join``)
+        again.pop("identity_binding", None)
+        if again != {key: value for key, value in inputs.items() if key != "identity_binding"}:
             problems.append("join_concrete_inputs")
         receipt_sides = refs.get("pcode_premise") or {}
         if receipt_sides and (
@@ -1779,6 +1788,87 @@ def contract_join_problems(f: PairFacts, column: Mapping[str, Any], registry: An
         ):
             problems.append("join_pcode_premise")
     return sorted(set(problems))
+
+
+#: Issue #348 PR-B: what a NOT_EQ's records say about P13, per pair (``identity_binding_join``)
+IDENTITY_PRE_BINDING = "pre_identity_binding"  # a tree written before PR-B (no fact, none declared)
+IDENTITY_VERIFIED = "joined"  # every fact joins the column, the signed target, the config and the signed result
+IDENTITY_MISMATCH = "mismatch"  # a declared tree whose facts fail a join (or are missing)
+
+
+def identity_binding_join(
+    f: PairFacts, column: Mapping[str, Any], *, declared: Optional[str],
+    expected: "ExpectedBinding", run_manifest: Mapping[str, str],
+) -> Tuple[str, List[str]]:
+    """``(class, problems)`` of one NOT_EQ column's binding facts (Issue #348 PR-B).
+
+    Every check compares the records' fact with an object **other than the record**:
+    the result's binding column, the signed target's binding, the run's config (the
+    binding derived from it, its contract and premise manifest digests) and the
+    signed result's preimage (the log's result is the signed one).  Which trees must
+    carry the fact is the run manifest's declaration
+    (``result_contract_identity_binding``), never the records' own shape.
+    """
+    from scripts.function_tracer_pcode.authority.decision.decision_contract import IDENTITY_BINDING_PROTOCOL
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        BindingRefused,
+        identity_binding_fact,
+    )
+    from scripts.function_tracer_pcode.reporting.runner_concrete_policy import (
+        KEY_DECISION_CONTRACT_DIGEST,
+        KEY_PREMISE_MANIFEST_DIGEST,
+    )
+
+    facts = [record["inputs"].get("identity_binding", _ABSENT) for record in column["records"]]
+    if declared is None:
+        if any(fact is not _ABSENT for fact in facts):
+            return IDENTITY_MISMATCH, ["identity_binding_without_declaration"]
+        return IDENTITY_PRE_BINDING, []
+    if declared != IDENTITY_BINDING_PROTOCOL:
+        return IDENTITY_MISMATCH, ["identity_binding_protocol_unknown"]
+    if any(fact is _ABSENT for fact in facts):
+        return IDENTITY_MISMATCH, ["record_without_identity_binding"]
+    problems: List[str] = []
+    if f.payload_signed is not True:
+        problems.append("identity_binding_result_not_signed")
+    try:
+        own = identity_binding_fact(f.binding)
+    except BindingRefused:
+        own = None
+        problems.append("identity_binding_column_unreadable")
+    for fact in facts:
+        if own is not None and fact != own:
+            problems.append("identity_binding_not_the_result_column")
+        if not isinstance(fact, Mapping):
+            continue
+        if fact.get("binding_digest") != f.target_binding:
+            problems.append("identity_binding_not_the_signed_target")
+        if not expected.applies or expected.digest is None or fact.get("binding_digest") != expected.digest:
+            problems.append("identity_binding_not_the_config")
+        if fact.get("premise_manifest_digest") != column["manifest"].get("digest"):
+            problems.append("identity_binding_manifest_not_the_column")
+        if fact.get("premise_manifest_digest") != run_manifest.get(KEY_PREMISE_MANIFEST_DIGEST):
+            problems.append("identity_binding_manifest_not_the_config")
+        if fact.get("decision_contract_digest") != run_manifest.get(KEY_DECISION_CONTRACT_DIGEST):
+            problems.append("identity_binding_contract_not_the_config")
+    problems = sorted(set(problems))
+    return (IDENTITY_MISMATCH if problems else IDENTITY_VERIFIED), problems
+
+
+_ABSENT = object()
+
+
+def _declared_identity_binding(tree: Tree) -> Tuple[Optional[str], bool]:
+    from scripts.function_tracer_pcode.reporting.runner_concrete_policy import (
+        KEY_RESULT_CONTRACT_IDENTITY_BINDING,
+    )
+
+    values = {manifest.get(KEY_RESULT_CONTRACT_IDENTITY_BINDING) for manifest in tree.manifests.values()}
+    if not values:
+        return None, True
+    if len(values) > 1:
+        return sorted(str(value) for value in values)[0], False
+    return next(iter(values)), True
 
 
 def not_eq_contract(tree: Tree) -> Dict[str, Any]:
@@ -1797,6 +1887,12 @@ def not_eq_contract(tree: Tree) -> Dict[str, Any]:
     )
 
     declared, halves_agree = _declared_contract(tree)
+    declared_identity, identity_agree = _declared_identity_binding(tree)
+    expected_bindings: Dict[int, ExpectedBinding] = {}
+    identity_classes: Counter = Counter()
+    identity_conditions: Counter = Counter()
+    #: Issue #348 PR-B (AC 24): the denominators kept apart
+    census: Counter = Counter()
     registry = production_guard_registry()
     problems: Counter = Counter()
     examples: List[str] = []
@@ -1822,6 +1918,16 @@ def not_eq_contract(tree: Tree) -> Dict[str, Any]:
 
     if not halves_agree:
         problems["declaration_differs_between_halves"] += 1
+    if not identity_agree:
+        problems["identity_binding_declaration_differs_between_halves"] += 1
+    for key, f in tree.facts.items():
+        census["pairs"] += 1
+        if f.finalization == "durable":
+            census["supervisor_terminal"] += 1
+        elif f.finalization != "resolved":
+            census["status_unverified"] += 1
+        elif not f.payload_read:
+            census["resolved_without_payload"] += 1
     columns_present = any(f.not_eq_contract is not None or f.not_eq_contract_state is not None
                           for f in tree.facts.values())
     if declared is None:
@@ -1874,6 +1980,28 @@ def not_eq_contract(tree: Tree) -> Dict[str, Any]:
                 bad(name, key)
         counts["complete" if not join else "joined_with_problems"] += 1
         manifests[column["manifest"]["digest"]] += 1
+        if declared_identity is None:
+            # a tree that declares no protocol: its records carry no fact (checked in the join)
+            run_manifest, expected = {}, ExpectedBinding(False)
+        else:
+            run_manifest = tree.manifest_for(tree.records[key])
+            if id(run_manifest) not in expected_bindings:
+                expected_bindings[id(run_manifest)] = expected_binding(run_manifest)
+            expected = expected_bindings[id(run_manifest)]
+        identity_class, identity_problems = identity_binding_join(
+            f, column, declared=declared_identity, expected=expected, run_manifest=run_manifest,
+        )
+        identity_classes[identity_class] += 1
+        for name in identity_problems:
+            bad(name, key)
+        for record in column["records"]:
+            identity_item = next(
+                item for item in record["conditions"] if item["condition"] == "PREMISE_MANIFEST_IN_IDENTITY"
+            )
+            identity_conditions[
+                f"{identity_class}/{record['lane']}/{record['inputs']['family']}/"
+                f"{identity_item['state']}/{identity_item['basis']}"
+            ] += 1
         for record in column["records"]:
             inputs = record["inputs"]
             family = inputs["family"]
@@ -1936,6 +2064,16 @@ def not_eq_contract(tree: Tree) -> Dict[str, Any]:
         "builder_states": dict(sorted(builder.items())),
         "column_bytes": _distribution(sizes),
         "builder_seconds": _distribution(seconds),
+        "identity_binding": {
+            "declared_protocol": declared_identity,
+            "census": dict(sorted(census.items())),
+            "not_eq_pairs": counts["not_eq"],
+            "not_eq_without_column": counts["missing"],
+            "columns": dict(sorted(identity_classes.items())),
+            "records_p13": dict(sorted(identity_conditions.items())),
+            "note": ("P13 is read from a record only in a column whose facts join the result's "
+                     "binding column, the signed target, the config and the signed result (#348)"),
+        },
         "note": ("a record, never a decision input: conditions are ESTABLISHED / UNESTABLISHED / "
                  "UNCHECKED / NOT_APPLICABLE; counts here are not promotions (#344)"),
     }

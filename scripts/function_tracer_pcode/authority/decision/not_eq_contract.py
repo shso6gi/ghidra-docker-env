@@ -142,6 +142,13 @@ class ConditionBasis(str, Enum):
     MANIFEST_COMPONENT_UNAVAILABLE = "MANIFEST_COMPONENT_UNAVAILABLE"
     MANIFEST_EVIDENCE_MISMATCH = "MANIFEST_EVIDENCE_MISMATCH"
     E6_IDENTITY_NOT_IMPLEMENTED = "E6_IDENTITY_NOT_IMPLEMENTED"
+    #: Issue #348 PR-B: PREMISE_MANIFEST_IN_IDENTITY from the record's binding fact
+    NO_EXECUTION_BINDING = "NO_EXECUTION_BINDING"
+    EXECUTION_BINDING_NOT_BOUND = "EXECUTION_BINDING_NOT_BOUND"
+    EXECUTION_BINDING_PROTOCOL_DIFFERS = "EXECUTION_BINDING_PROTOCOL_DIFFERS"
+    GHIDRA_RUNTIME_NOT_MATCHED = "GHIDRA_RUNTIME_NOT_MATCHED"
+    MANIFEST_NOT_THE_BOUND_ONE = "MANIFEST_NOT_THE_BOUND_ONE"
+    MANIFEST_BOUND_IN_IDENTITY = "MANIFEST_BOUND_IN_IDENTITY"
 
 
 class ContractFamily(str, Enum):
@@ -502,11 +509,62 @@ def assess_conditions(inputs: Mapping[str, Any], *, manifest: Mapping[str, Any])
             B.MANIFEST_COMPONENT_UNAVAILABLE if consistency == "unavailable" else B.MANIFEST_EVIDENCE_MISMATCH,
             (manifest_digest, *refs),
         ))
-    # E6 binds the manifest into the execution identity; until then it is only recorded
-    out.append(_condition(C.PREMISE_MANIFEST_IN_IDENTITY, S.UNCHECKED, B.E6_IDENTITY_NOT_IMPLEMENTED))
+    out.append(_identity_condition(inputs, manifest_digest))
     if [item["condition"] for item in out] != [item.value for item in NotEqContractCondition]:
         raise AssertionError("assess_conditions lists every condition once, in order")
     return out
+
+
+def _identity_condition(inputs: Mapping[str, Any], manifest_digest: str) -> Dict[str, Any]:
+    """``PREMISE_MANIFEST_IN_IDENTITY`` from the record's binding fact (Issue #348 PR-B).
+
+    A record written before PR-B has no ``identity_binding`` input: its condition
+    stays ``UNCHECKED`` (``E6_IDENTITY_NOT_IMPLEMENTED``), exactly as it was written,
+    so old records re-assess to themselves.  A PR-B record always has the input:
+
+    * ``None`` -- the result ran with no execution binding (``UNCHECKED``);
+    * ``ESTABLISHED`` only when the fact is of this protocol, ``BOUND``, its running
+      Ghidra matched the installed one, and the premise manifest the binding names
+      is the manifest this column carries;
+    * otherwise ``UNESTABLISHED`` with the first unmet one as the basis.
+
+    The fact comes from the result's binding column, and the classifier signs the
+    result only when every record's fact is that column's, which it has joined to
+    the signed target (``execution_binding.verify_contract_identity_bindings``): a
+    CLI value or the record alone never establishes the condition.
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.decision_contract import (
+        GHIDRA_RUNTIME_MATCH,
+        IDENTITY_BINDING_PROTOCOL,
+    )
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        STATE_BOUND,
+        BindingRefused,
+        validate_identity_binding_fact,
+    )
+
+    C, S, B = NotEqContractCondition, ConditionState, ConditionBasis
+    if "identity_binding" not in inputs:
+        return _condition(C.PREMISE_MANIFEST_IN_IDENTITY, S.UNCHECKED, B.E6_IDENTITY_NOT_IMPLEMENTED)
+    try:
+        fact = validate_identity_binding_fact(inputs["identity_binding"])
+    except BindingRefused as exc:
+        raise ValueError(f"NOT_EQ contract identity binding: {exc}") from exc
+    if fact is None:
+        return _condition(C.PREMISE_MANIFEST_IN_IDENTITY, S.UNCHECKED, B.NO_EXECUTION_BINDING)
+    refs = (fact["binding_digest"], fact["premise_manifest_digest"])
+    if fact["protocol"] != IDENTITY_BINDING_PROTOCOL:
+        basis = B.EXECUTION_BINDING_PROTOCOL_DIFFERS
+    elif fact["state"] != STATE_BOUND:
+        basis = B.EXECUTION_BINDING_NOT_BOUND
+    elif fact["ghidra_runtime_check"] != GHIDRA_RUNTIME_MATCH:
+        basis = B.GHIDRA_RUNTIME_NOT_MATCHED
+    elif fact["premise_manifest_digest"] != manifest_digest:
+        basis = B.MANIFEST_NOT_THE_BOUND_ONE
+    else:
+        return _condition(C.PREMISE_MANIFEST_IN_IDENTITY, S.ESTABLISHED, B.MANIFEST_BOUND_IN_IDENTITY, refs)
+    return _condition(C.PREMISE_MANIFEST_IN_IDENTITY, S.UNESTABLISHED, basis, refs)
 
 
 # ---------------------------------------------------------------- inputs
@@ -520,8 +578,12 @@ def smt_inputs(
     m2: Optional[Mapping[str, Any]],
     residual_assumptions: Iterable[str],
     eq_side_present: bool,
+    identity_binding: Optional[Mapping[str, Any]],
 ) -> Dict[str, Any]:
-    """The recorded inputs of an SMT counterexample's record."""
+    """The recorded inputs of an SMT counterexample's record.
+
+    ``identity_binding`` is the result's binding fact
+    (``execution_binding.identity_binding_fact``; ``None`` when it ran with none)."""
 
     return {
         "family": ContractFamily.SMT_COUNTEREXAMPLE.value,
@@ -532,6 +594,7 @@ def smt_inputs(
         "observation": {"basis": "SMT_STATIC_PROVENANCE"},
         "residual_assumptions": sorted(set(residual_assumptions)),
         "eq_side_present": bool(eq_side_present),
+        "identity_binding": _fact(identity_binding),
     }
 
 
@@ -541,8 +604,11 @@ def concrete_inputs(
     evidence_payload: Mapping[str, Any],
     sparing_declarations: Iterable[Tuple[str, Iterable[str]]],
     eq_side_present: bool,
+    identity_binding: Optional[Mapping[str, Any]],
 ) -> Dict[str, Any]:
-    """The recorded inputs of a concrete counterexample's record (from its E3 record)."""
+    """The recorded inputs of a concrete counterexample's record (from its E3 record).
+
+    ``identity_binding`` as in ``smt_inputs``."""
 
     core = evidence_payload["core"]
     validity = core["input_validity"]
@@ -615,7 +681,17 @@ def concrete_inputs(
             str(premise.get("kind")) for premise in core.get("premises") or () if isinstance(premise, Mapping)
         }),
         "eq_side_present": bool(eq_side_present),
+        "identity_binding": _fact(identity_binding),
     }
+
+
+def _fact(identity_binding: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        validate_identity_binding_fact,
+    )
+
+    fact = validate_identity_binding_fact(identity_binding)
+    return None if fact is None else {key: fact[key] for key in sorted(fact)}
 
 
 # ---------------------------------------------------------------- record and column

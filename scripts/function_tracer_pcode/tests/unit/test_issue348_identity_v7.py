@@ -207,7 +207,7 @@ def test_the_ghidra_version_and_the_binding_protocol_are_components():
     a = dc.build_decision_contract(ghidra_version=VERSION)
     b = dc.build_decision_contract(ghidra_version="12.0.2")
     assert a.digest != b.digest and a.premise_manifest_digest != b.premise_manifest_digest
-    assert a.component("identity_binding_protocol") == "pair-binding-v1"
+    assert a.component("identity_binding_protocol") == "contract-binding-v2"
     assert a.component("input_validity_methods").endswith("M3=evaluation_only;M4=not_implemented")
     assert a.available and not dc.build_decision_contract(ghidra_version="unavailable").available
 

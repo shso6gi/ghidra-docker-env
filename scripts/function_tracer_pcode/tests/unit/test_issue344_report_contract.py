@@ -70,7 +70,9 @@ def _smt_pair(key=("s", "f", "1", "1"), *, eq_scope=False, binding_change=None, 
     inputs = smt_inputs(
         proof_kind="SAFE_COUNTEREXAMPLE", proof_artifact_digest="A" * 64,
         safety_basis=ConditionBasis.SAT_SAFETY_RESOLVED, m2=m2, residual_assumptions=(), eq_side_present=False,
+        identity_binding=None,
     )
+    inputs.pop("identity_binding")  # a record of a tree before Issue #348 PR-B (test_issue348_contract_identity)
     binding = {
         "result_occurrence_id": "occ", "decision_receipt_digest": "D" * 64, "conditional_receipt_digest": None,
         "evidence_receipt_digest": "E" * 64, "proof_artifact_digest": "A" * 64, "formula_digest": "F" * 64,
@@ -112,8 +114,9 @@ def _concrete_pair(key=("s", "f", "2", "2"), *, sparing=None, refs_change=None, 
     inputs = concrete_inputs(
         proof_kind="CONDITIONAL_CONCRETE_COUNTEREXAMPLE", evidence_payload=evidence,
         sparing_declarations=[(REASON, ["CONDITIONAL"])] if sparing is None else sparing,
-        eq_side_present=False,
+        eq_side_present=False, identity_binding=None,
     )
+    inputs.pop("identity_binding")  # a record of a tree before Issue #348 PR-B
     binding = {
         "result_occurrence_id": "occ", "decision_receipt_digest": "D" * 64, "conditional_receipt_digest": "Q" * 64,
         "evidence_receipt_digest": "K" * 64, "proof_artifact_digest": None, "formula_digest": None,
