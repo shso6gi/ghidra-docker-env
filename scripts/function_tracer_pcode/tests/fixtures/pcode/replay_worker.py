@@ -54,6 +54,7 @@ def _forbid_solver() -> None:
 def run(
     case_dir: Path, *, case_id: str, variant: str, fast_path: Optional[bool],
     forbid_solver: bool, concrete: bool = False, main_promotion: str = "off",
+    execution_binding: str = "none",
 ) -> Dict[str, Any]:
     left = json.loads((case_dir / "left.json").read_text(encoding="utf-8"))
     right = json.loads((case_dir / "right.json").read_text(encoding="utf-8"))
@@ -71,6 +72,7 @@ def run(
         identical_fast_path=fast_path,
         concrete_recording=concrete_recording,
         main_promotion=main_promotion,
+        execution_binding=execution_binding,
     )
     seconds = time.monotonic() - started
     return replay_report(
@@ -91,6 +93,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--concrete", action="store_true")
     # Issue #344 (E5 PR-B, AC 15): replay with the concrete main promotion on
     parser.add_argument("--main-promotion", choices=("off", "on"), default="off")
+    # Issue #348 PR-B: replay under the binding a runner launches the pair with
+    parser.add_argument("--execution-binding", choices=("none", "runner"), default="none")
     parser.add_argument("--output", required=True)
     args = parser.parse_args(argv)
 
@@ -100,6 +104,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         forbid_solver=bool(args.forbid_solver),
         concrete=bool(args.concrete),
         main_promotion=args.main_promotion,
+        execution_binding=args.execution_binding,
     )
     # 既定の JSON encoder だけを使う。``default=`` を付けると、serialize でき
     # ない値が黙って文字列になり、親が payload を authority へ通せなくなる。
