@@ -503,9 +503,17 @@ limits, the evaluation wrapper's fingerprint). Every pair target
 environment digest. The binding is checked twice: the pair child rebuilds it from what it
 actually parsed and its own descriptor before any analysis, and ends without a result (exit
 78) on a mismatch, an unreadable descriptor or a JVM that is not the installed Ghidra; the
-classifier signs a resolved result only when its `concrete_execution_binding` column (fixed
-bound, never truncated, on every result) is `BOUND` to the target's binding. A pair refused
-either way has no signed status, is INCOMPLETE, and is rescheduled by a resume.
+classifier reads the target once, signs that same object, and signs a resolved result only
+when its `concrete_execution_binding` column (fixed bound, never truncated, on every result)
+is `BOUND` to that target's binding and, for any outcome but a pre-JVM startup ERROR, its JVM
+was checked (`MATCH`). A pair refused either way has no signed status, is INCOMPLETE, and is
+rescheduled by a resume (the runner runs its supervisor in canonical-result mode, so a child
+that ends without a valid result is never signed; only a deadline gives a signed TIMEOUT).
+The evaluation report's `execution_bindings` reads each state from its own authority: the run
+manifest's schema key (an unreadable v7 manifest is `manifest_invalid`), the signed status's
+verified ending (`supervisor_terminal` only for a signed deadline terminal; a signed child
+result without its column is `missing`; an unsigned status is `status_unverified`), the
+signed target's binding (`target_other_binding`), then the column.
 
 A v7 run reuses a pair only under its exact target: the source digest is always required
 (no cross-checkout compatibility), and no function-summary or ERROR-only summary reuse. A
