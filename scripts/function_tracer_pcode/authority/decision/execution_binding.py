@@ -185,13 +185,18 @@ def validate_binding_record(record: Any) -> Mapping[str, Any]:
     return record
 
 
-def verify_record_against_target(payload: Mapping[str, Any], target: Mapping[str, Any]) -> None:
+def verify_record_against_target(
+    payload: Mapping[str, Any], target: Mapping[str, Any], *, outcome: str,
+) -> None:
     """The classifier's check before signing a resolved result (``BindingRefused`` otherwise).
 
     The result must carry the column, in state ``BOUND``, with the binding digest
-    the target names, and a JVM that was the installed Ghidra (or never started:
-    a startup ERROR).  A target without a binding digest (v1) is refused: it
-    cannot say what the result was meant to run under.
+    the target names, and a JVM that was the installed Ghidra.  ``NOT_CHECKED`` (no
+    JVM was started) is accepted only for an ``ERROR`` result (``outcome``, the
+    signed envelope's): a startup / import ERROR the child emits before its JVM
+    runs.  Any analysis outcome comes after the JVM check, so it must be ``MATCH``.
+    A target without a binding digest (v1) is refused: it cannot say what the
+    result was meant to run under.
     """
 
     from scripts.function_tracer_pcode.authority.decision.decision_contract import (
@@ -209,7 +214,10 @@ def verify_record_against_target(payload: Mapping[str, Any], target: Mapping[str
         raise BindingRefused(f"the result's execution binding is {record['state']}")
     if record["binding_digest"] != target_digest:
         raise BindingRefused("the result ran under another execution binding than its target")
-    if record["ghidra_runtime_check"] not in (GHIDRA_RUNTIME_MATCH, GHIDRA_RUNTIME_NOT_CHECKED):
+    runtime = record["ghidra_runtime_check"]
+    if runtime == GHIDRA_RUNTIME_NOT_CHECKED and outcome != "ERROR":
+        raise BindingRefused(f"an {outcome} result whose running Ghidra was never checked")
+    if runtime not in (GHIDRA_RUNTIME_MATCH, GHIDRA_RUNTIME_NOT_CHECKED):
         raise BindingRefused("the result's running Ghidra was not checked against the installed one")
 
 

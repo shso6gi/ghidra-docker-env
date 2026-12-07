@@ -647,7 +647,12 @@ def _attach_concrete_execution_setting(result, args) -> None:
 #: The failures that leave the child unable to build its execution binding
 #: (a contract or plan it cannot read).  Under the runner they end the pair
 #: without a result; outside it they are raised as they are.
-_BINDING_BUILD_FAILURES = (ImportError, OSError, ValueError, TypeError, KeyError)
+
+
+_BINDING_BUILD_FAILURES = (
+    ImportError, OSError, ValueError, TypeError, LookupError, AttributeError,
+    ArithmeticError, RuntimeError,
+)
 
 
 def _refuse_execution_binding(reason: str) -> None:
@@ -697,6 +702,10 @@ def _establish_execution_binding(args) -> None:
         promotion = promotion if promotion in ("off", "on") else "off"
         binding = build_execution_binding(plan=plan, main_promotion=promotion, contract=contract)
     except _BINDING_BUILD_FAILURES as exc:
+        # a bound child never runs on a binding it could not build; a hand-run child (no
+        # expected digest) raises as before.  A failure outside these types ends the
+        # child by its traceback, still before any result: the runner's supervisor
+        # (canonical-result mode) then has no envelope and signs nothing.
         if expected is not None:
             _refuse_execution_binding(f"the binding cannot be built: {type(exc).__name__}: {exc}")
         raise
@@ -731,6 +740,7 @@ def _check_running_ghidra(args) -> None:
     context = getattr(args, "_concrete_execution_binding_state", None)
     if not isinstance(context, dict):
         return
+    # ``unavailable`` when the version cannot be read: a bound child then refuses
     running = jvm_ghidra_version()
     check = ghidra_runtime_check(context["ghidra_installed"], running)
     if context["state"] == STATE_BOUND and check != GHIDRA_RUNTIME_MATCH:

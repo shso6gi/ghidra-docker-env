@@ -11,8 +11,10 @@ Fixed here:
 * a child whose actual setting is not the binding the runner launched it with ends
   without a result (``BINDING_REFUSED_EXIT``): no signed status, the pair is
   INCOMPLETE (``run_pair`` 3) and a resume schedules it again;
-* a resolved result whose binding is not the one its target names, or that carries
-  no binding column, is not signed (classification fails: INCOMPLETE, rescheduled);
+* a resolved result whose binding is not the one its target names, that carries
+  no binding column, whose column was changed after it was built, or whose JVM was
+  never checked against the installed Ghidra (an analysis outcome), is not signed
+  (classification fails: INCOMPLETE, rescheduled);
 * a bound result under its own target is signed and is the one a resume reuses.
 """
 
@@ -29,7 +31,10 @@ from scripts.function_tracer_pcode.tests.unit.test_issue165_runner_terminal impo
     run_runner_harness,
 )
 
-PAIRS = ("unknownpair", "refusepair", "foreigntargetpair", "nobindingpair")
+PAIRS = (
+    "unknownpair", "refusepair", "foreigntargetpair", "nobindingpair",
+    "tamperedbindingpair", "notcheckedpair",
+)
 
 
 @pytest.fixture(scope="module")
@@ -96,6 +101,24 @@ def test_a_result_without_the_binding_column_is_not_signed(harness):
     assert _skip_decision(tmp, "nobindingpair") == "SCHEDULE"
 
 
+def test_a_result_whose_column_was_changed_is_not_signed(harness):
+    tmp, _completed = harness
+    status, rc, _log = _pair(tmp, "tamperedbindingpair")
+    assert rc == 3
+    assert status["classification_valid"] is False
+    assert "BindingRefused" in status["detail"]
+    assert _skip_decision(tmp, "tamperedbindingpair") == "SCHEDULE"
+
+
+def test_an_analysis_result_whose_jvm_was_never_checked_is_not_signed(harness):
+    tmp, _completed = harness
+    status, rc, log = _pair(tmp, "notcheckedpair")
+    assert rc == 3
+    assert status["classification_valid"] is False
+    assert "never checked" in status["detail"]
+    assert _skip_decision(tmp, "notcheckedpair") == "SCHEDULE"
+
+
 def test_only_the_refused_pairs_fail_the_run(harness):
     _tmp, completed = harness
-    assert "RUN_PAIR_FAILURES=3" in completed.stdout, completed.stdout + completed.stderr
+    assert "RUN_PAIR_FAILURES=5" in completed.stdout, completed.stdout + completed.stderr

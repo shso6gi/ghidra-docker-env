@@ -333,7 +333,16 @@ def _v2_target(binding_digest):
 def test_the_classifier_signs_only_a_bound_record_of_its_target():
     record = _record()
     target = _v2_target(record["binding_digest"])
-    eb.verify_record_against_target({"concrete_execution_binding": record}, target)
+    for outcome in ("EQUIVALENT", "NOT_EQ", "UNKNOWN", "ERROR"):
+        eb.verify_record_against_target({"concrete_execution_binding": record}, target, outcome=outcome)
+    # no JVM was started: only a startup / import ERROR may carry it, never an analysis outcome
+    not_checked = _record(runtime="NOT_CHECKED")
+    eb.verify_record_against_target({"concrete_execution_binding": not_checked}, target, outcome="ERROR")
+    for outcome in ("EQUIVALENT", "NOT_EQ", "UNKNOWN", "TIMEOUT"):
+        with pytest.raises(eb.BindingRefused, match="never checked"):
+            eb.verify_record_against_target(
+                {"concrete_execution_binding": not_checked}, target, outcome=outcome,
+            )
     refusals = [
         ({}, target),
         ({"concrete_execution_binding": None}, target),
@@ -345,7 +354,7 @@ def test_the_classifier_signs_only_a_bound_record_of_its_target():
     ]
     for payload, candidate in refusals:
         with pytest.raises(eb.BindingRefused):
-            eb.verify_record_against_target(payload, candidate)
+            eb.verify_record_against_target(payload, candidate, outcome="UNKNOWN")
 
 
 # --------------------------------------------------------------------------

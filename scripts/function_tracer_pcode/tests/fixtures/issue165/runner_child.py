@@ -37,10 +37,14 @@ SCRIPTS = {
     # Issue #348: the execution binding.  ``refusepair``'s child actually runs another
     # setting than the runner bound (promotion on), so the production check ends it
     # without a result; ``foreigntargetpair``'s result is bound, but its runner-built
-    # target names another binding; ``nobindingpair``'s result carries no column.
+    # target names another binding; ``nobindingpair``'s result carries no column;
+    # ``tamperedbindingpair``'s column was changed after it was built (its digest no
+    # longer recomputes); ``notcheckedpair``'s UNKNOWN never had its JVM checked.
     "refusepair": (Checkpoint(), Envelope("UNKNOWN"), Exit()),
     "foreigntargetpair": (Checkpoint(), Envelope("UNKNOWN"), Exit()),
     "nobindingpair": (Checkpoint(), Envelope("UNKNOWN"), Exit()),
+    "tamperedbindingpair": (Checkpoint(), Envelope("UNKNOWN"), Exit()),
+    "notcheckedpair": (Checkpoint(), Envelope("UNKNOWN"), Exit()),
 }
 
 
@@ -51,9 +55,11 @@ def execution_binding_record(arguments: list[str], function: str):
 
     from types import SimpleNamespace
 
+    from scripts.function_tracer_pcode.authority.decision import research_premises
     from scripts.function_tracer_pcode.cli.args import build_parser
     from scripts.function_tracer_pcode.cli.commands.equivalence import (
         _attach_execution_binding,
+        _check_running_ghidra,
         _establish_execution_binding,
     )
 
@@ -61,9 +67,18 @@ def execution_binding_record(arguments: list[str], function: str):
     if function == "refusepair":
         args.concrete_main_promotion = "on"
     _establish_execution_binding(args)
+    if function != "notcheckedpair":
+        # the production check once the JVM runs (no JVM here: it reports the installed one)
+        installed = args._concrete_execution_binding_state["ghidra_installed"]
+        research_premises.jvm_ghidra_version = lambda: installed
+        _check_running_ghidra(args)
     holder = SimpleNamespace(concrete_execution_binding=None)
     _attach_execution_binding(holder, args)
-    return holder.concrete_execution_binding
+    record = holder.concrete_execution_binding
+    if function == "tamperedbindingpair":
+        record = json.loads(json.dumps(record))
+        record["binding"]["stage_plan"]["budget_seconds"] = "999"
+    return record
 
 
 def _value(arguments: list[str], flag: str, count: int = 1) -> list[str]:

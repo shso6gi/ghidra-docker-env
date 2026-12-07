@@ -1350,9 +1350,11 @@ def classify_pair_status(
     結果も解析も残さない）。
 
     署名する production の入口（``main`` の ``--classify-pair-log``）は、署名する target の
-    読み手を必ず渡す（読むのは RESOLVED のときだけ: 採用できない projection の診断は従来どおり
-    target より先に出る）。渡さない呼び出し（supervisor の判断だけを確かめる test harness）は
-    署名しないので、binding の照合も行わない。
+    読み手を必ず渡す。target は projection の照合の後に **1 度だけ** 読み（採用できない
+    projection の診断は従来どおり target より先に出る）、検証した写しを照合に使い、同じ写しを
+    ``pair_execution_target`` として返す（呼び出し側はそれをそのまま署名し、読み直さない:
+    照合したものと署名するものが別の読み取りにならない）。渡さない呼び出し（supervisor の
+    判断だけを確かめる test harness）は署名しないので、binding の照合も行わない。
     """
     from scripts.function_tracer_pcode.authority.process.supervisor import (
         DurableCheckpointStore,
@@ -1402,6 +1404,12 @@ def classify_pair_status(
             f"{status} projection does not join the durable terminal authority"
         )
     conditional: Mapping[str, Any] = {}
+    # Issue #348: the target is read **once**, after the projection checks; the binding is
+    # checked against that object and the same object is what the caller signs (returned
+    # as ``pair_execution_target``), so what was checked is what is signed.
+    target: Optional[Mapping[str, Any]] = None
+    if load_pair_execution_target is not None:
+        target = _frozen_pair_execution_target(load_pair_execution_target())
     if status == "RESOLVED":
         envelope = authority.envelope
         _require_logged_result(log_path, envelope)
@@ -1409,8 +1417,10 @@ def classify_pair_status(
             verify_record_against_target,
         )
 
-        if load_pair_execution_target is not None:
-            verify_record_against_target(envelope.payload, load_pair_execution_target())
+        if target is not None:
+            verify_record_against_target(
+                envelope.payload, target, outcome=envelope.outcome.value,
+            )
         conditional = conditional_pair_status_projection(
             envelope.payload,
             result_occurrence_id=expected["result_occurrence_id"],
@@ -1427,7 +1437,22 @@ def classify_pair_status(
         **conditional,
         "supervisor_status": status,
         "supervisor_projection_digest": projection_digest,
+        **({} if target is None else {"pair_execution_target": target}),
     }
+
+
+def _frozen_pair_execution_target(loaded: Any) -> Mapping[str, Any]:
+    """A private, validated copy of the target the caller loaded (Issue #348): later
+    changes to the loaded object (or the file) cannot reach what is checked and signed."""
+    from scripts.function_tracer_pcode.authority.decision.pair_target import (
+        validate_pair_execution_target,
+    )
+
+    target = json.loads(json.dumps(loaded, sort_keys=True))
+    if not isinstance(target, dict):
+        raise ValueError("pair execution target is not an object")
+    validate_pair_execution_target(target)
+    return target
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -1484,9 +1509,9 @@ def main(arguments: list[str] | None = None) -> int:
             worker_signing_key_file=Path(args.worker_signing_key_file),
             load_pair_execution_target=load_target,
         )
-        target = load_target()
+        # the target the classifier checked, as it checked it (never read again here)
         sealed_status = seal_pair_status(
-            {**status, "pair_execution_target": target},
+            status,
             private_key_path=Path(args.pair_status_signing_private_key_file),
             public_key_path=Path(args.pair_status_verification_key_file),
         )
