@@ -528,6 +528,22 @@ def resume_disposition_should_skip(disposition: str, *, mode: str) -> bool:
     return mode == "NORMAL_RESUME" or disposition != "FAILED_INFRASTRUCTURE"
 
 
+#: The result payload's own seal, outside the preimage the signed status names.
+_RESULT_BUNDLE_FIELD = "canonical_result_finalization_bundle"
+
+
+def result_payload_preimage_digest(payload: Any) -> str | None:
+    """The preimage digest of a result payload (the payload without its own bundle):
+    the value a signed status names as ``canonical_result_payload_preimage_digest``
+    (Issue #348: reports read a pair log's result only when it is the signed one)."""
+
+    if not isinstance(payload, dict):
+        return None
+    return authority_digest({
+        key: value for key, value in payload.items() if key != _RESULT_BUNDLE_FIELD
+    })
+
+
 def pair_status_file_skip_decision(
     pair_status_path: Path, *, log_path: Path, public_key_path: Path,
     expected_pair_target_path: Path, mode: str,

@@ -162,23 +162,29 @@ def test_the_run_manifests_schema_key_decides_whether_a_binding_applies():
         ) == ce.BINDING_MANIFEST_INVALID
 
 
-def _state(finalization, column, *, target=None, expected=None):
+def _state(finalization, column, *, target=None, expected=None, signed=True):
     record = _record()
     expected = expected or ce.ExpectedBinding(True, record["binding_digest"])
     return ce.binding_state(
         expected, finalization=finalization,
         target_binding=record["binding_digest"] if target is None else target, column=column,
+        result_signed=signed,
     )
 
 
 def test_binding_states_come_from_the_signed_status_not_from_the_payloads_shape():
     record = _record()
     assert _state(FINALIZATION_RESOLVED, record) == ce.BINDING_BOUND
-    # the supervisor's signed deadline terminal: no child output, or a column of the run's
-    assert _state(FINALIZATION_DURABLE, None) == ce.BINDING_SUPERVISOR_TERMINAL
-    assert _state(FINALIZATION_DURABLE, record) == ce.BINDING_SUPERVISOR_TERMINAL
+    # the supervisor's own signed deadline terminal signs no child result: whatever the
+    # child printed (nothing, a column, a damaged one) is not read
+    tampered = json.loads(json.dumps(record))
+    tampered["binding"]["main_promotion"] = "on"
+    for column in (None, record, tampered, "not a record"):
+        assert _state(FINALIZATION_DURABLE, column) == ce.BINDING_SUPERVISOR_TERMINAL
     # a signed child result whose column was deleted (or whose payload is gone) is missing
     assert _state(FINALIZATION_RESOLVED, None) == ce.BINDING_MISSING
+    # a log whose result is not the one the status signed is never read for its column
+    assert _state(FINALIZATION_RESOLVED, record, signed=False) == ce.BINDING_RESULT_NOT_SIGNED
     # no valid signed status (refused, INCOMPLETE, forged): never a terminal
     for column in (None, record):
         assert _state(FINALIZATION_UNVERIFIED, column) == ce.BINDING_STATUS_UNVERIFIED
@@ -186,13 +192,10 @@ def test_binding_states_come_from_the_signed_status_not_from_the_payloads_shape(
     for target in ("f" * 64, ""):
         assert _state(FINALIZATION_RESOLVED, record, target=target) == ce.BINDING_TARGET_OTHER
         assert _state(FINALIZATION_DURABLE, None, target=target) == ce.BINDING_TARGET_OTHER
-    # the column itself, for a child result and for one printed under a deadline
-    tampered = json.loads(json.dumps(record))
-    tampered["binding"]["main_promotion"] = "on"
-    for finalization in (FINALIZATION_RESOLVED, FINALIZATION_DURABLE):
-        assert _state(finalization, tampered) == ce.BINDING_INVALID
-        assert _state(finalization, "not a record") == ce.BINDING_INVALID
-        assert _state(finalization, _record(state=eb.STATE_NOT_SUPPLIED)) == ce.BINDING_UNBOUND
+    # the column of a signed child result
+    assert _state(FINALIZATION_RESOLVED, tampered) == ce.BINDING_INVALID
+    assert _state(FINALIZATION_RESOLVED, "not a record") == ce.BINDING_INVALID
+    assert _state(FINALIZATION_RESOLVED, _record(state=eb.STATE_NOT_SUPPLIED)) == ce.BINDING_UNBOUND
     other = ce.ExpectedBinding(True, "f" * 64)
     assert ce.binding_state(
         other, finalization=FINALIZATION_RESOLVED, target_binding="f" * 64, column=record,
@@ -206,3 +209,37 @@ def test_binding_states_come_from_the_signed_status_not_from_the_payloads_shape(
     assert ce.BINDING_OK_STATES == {
         ce.BINDING_BOUND, ce.BINDING_NOT_APPLICABLE, ce.BINDING_SUPERVISOR_TERMINAL,
     }
+
+
+# --------------------------------------------------------------------------
+# the log is read only as the result its status signed (resume, chain, report)
+
+
+def test_a_result_is_the_signed_one_only_by_its_preimage_digest():
+    from scripts.function_tracer_pcode.authority.decision import pair_status_authority as psa
+
+    payload = {"final_outcome": "UNKNOWN", "concrete_execution_binding": _record(),
+               "canonical_result_finalization_bundle": {"sealed": "elsewhere"}}
+    digest = psa.result_payload_preimage_digest(payload)
+    # the bundle is outside the preimage; any other field is not
+    assert psa.result_payload_preimage_digest(
+        dict(payload, canonical_result_finalization_bundle={"other": 1})) == digest
+    assert psa.result_payload_preimage_digest(
+        {k: v for k, v in payload.items() if k != "concrete_execution_binding"}) != digest
+    assert psa.result_payload_preimage_digest("not a payload") is None
+
+
+def test_the_report_integrity_flags_a_log_that_is_not_the_signed_result():
+    from types import SimpleNamespace
+
+    def facts(signed):
+        return ce.PairFacts(
+            key=("s", "f", "B1", "B2"), label="EQ", neq_core=False, outcome="UNKNOWN",
+            conditional=None, left_sha256=None, right_sha256=None,
+            payload_read=True, payload_final_outcome="UNKNOWN", payload_signed=signed,
+        )
+
+    for signed, ok in ((True, True), (None, True), (False, False)):
+        report = ce.integrity(SimpleNamespace(facts={("s", "f", "B1", "B2"): facts(signed)}))
+        assert report["ok"] is ok
+        assert ("result_json_not_the_signed_result" in report["failures"]) is (not ok)

@@ -162,6 +162,9 @@ class PairFacts:
     setting: Optional[Mapping[str, Any]] = None
     #: Issue #348: the execution binding column (what the pair actually ran under)
     binding: Any = None
+    #: Issue #348: whether the log's result is the one the verified status signed
+    #: (``None`` for a status that signs no child result, or that does not verify)
+    payload_signed: Optional[bool] = None
     lane: Optional[str] = None
     lane_skipped: Optional[str] = None
     lane_external_proof_kind: Optional[str] = None
@@ -307,6 +310,16 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     if payload is None:
         return facts
     facts.payload_read = True
+    from scripts.function_tracer_pcode.authority.decision.pair_status_authority import (
+        FINALIZATION_RESOLVED,
+        result_payload_preimage_digest,
+    )
+
+    if record.finalization == FINALIZATION_RESOLVED:
+        facts.payload_signed = (
+            record.payload_preimage_digest is not None
+            and result_payload_preimage_digest(dict(payload)) == record.payload_preimage_digest
+        )
     facts.payload_final_outcome = _text(payload.get("final_outcome"))
     facts.payload_conditional = _text(payload.get("conditional_outcome"))
     diagnostics = payload.get("diagnostics")
@@ -685,6 +698,7 @@ def setting_check(tree: Tree) -> Dict[str, Any]:
             finalization=record.finalization,
             target_binding=record.target_execution_binding_digest,
             column=facts.binding if facts.payload_read else None,
+            result_signed=facts.payload_signed is not False,
         )
         bindings[state] += 1
         if state not in BINDING_OK_STATES and len(binding_examples) < 10:
@@ -744,10 +758,10 @@ def setting_check(tree: Tree) -> Dict[str, Any]:
 #: signed under is its signed target's; what the child ran under is the column.
 BINDING_BOUND = "bound"  # a signed child result, its target and its column the run's binding
 BINDING_NOT_APPLICABLE = "not_applicable"  # a run before v7 (its manifest names an older schema)
-#: the supervisor's own signed terminal (a deadline TIMEOUT) under the run's binding: no
-#: child result is adopted from it (a column the child printed anyway must still be the
-#: run's binding)
+#: the supervisor's own signed terminal (a deadline TIMEOUT) under the run's binding: it
+#: signs no child result, so whatever the child printed anyway is not read
 BINDING_SUPERVISOR_TERMINAL = "supervisor_terminal"
+BINDING_RESULT_NOT_SIGNED = "result_not_signed"  # the log's result is not the one the status signed
 BINDING_MANIFEST_INVALID = "manifest_invalid"  # names v7 (or an unknown schema) but does not read
 BINDING_STATUS_UNVERIFIED = "status_unverified"  # no valid signed status (refused, INCOMPLETE, forged)
 BINDING_TARGET_OTHER = "target_other_binding"  # the signed target names another binding (or none)
@@ -806,9 +820,12 @@ def expected_binding_digest(run_manifest: Mapping[str, str]) -> Optional[str]:
 
 def binding_state(
     expected: ExpectedBinding, *, finalization: str, target_binding: Optional[str],
-    column: Any,
+    column: Any, result_signed: bool = True,
 ) -> str:
-    """One pair's binding against its run (see the ``BINDING_*`` states above)."""
+    """One pair's binding against its run (see the ``BINDING_*`` states above).
+
+    ``result_signed`` is whether the log's result is the one a resolved status signed
+    (``PairFacts.payload_signed``); the column is read only from that result."""
     from scripts.function_tracer_pcode.authority.decision.execution_binding import (
         STATE_BOUND,
         BindingRefused,
@@ -827,10 +844,12 @@ def binding_state(
         return BINDING_STATUS_UNVERIFIED
     if target_binding != expected.digest:
         return BINDING_TARGET_OTHER
+    if finalization == FINALIZATION_DURABLE:
+        return BINDING_SUPERVISOR_TERMINAL
     if column is None:
-        if finalization == FINALIZATION_DURABLE:
-            return BINDING_SUPERVISOR_TERMINAL
         return BINDING_MISSING
+    if not result_signed:
+        return BINDING_RESULT_NOT_SIGNED
     try:
         record = validate_binding_record(column)
     except BindingRefused:
@@ -839,7 +858,7 @@ def binding_state(
         return BINDING_UNBOUND
     if record["binding_digest"] != expected.digest:
         return BINDING_OTHER
-    return BINDING_SUPERVISOR_TERMINAL if finalization == FINALIZATION_DURABLE else BINDING_BOUND
+    return BINDING_BOUND
 
 
 # --------------------------------------------------------------------------
@@ -1533,6 +1552,9 @@ def integrity(tree: Tree) -> Dict[str, Any]:
     for key, f in tree.facts.items():
         if not f.payload_read:
             continue
+        # Issue #348: every column below is read from the log; it must be the signed result
+        if f.payload_signed is False:
+            bad("result_json_not_the_signed_result", key)
         if (f.conditional or None) != (f.payload_conditional or None):
             bad("status_conditional_vs_result_json", key)
         if f.conditional is not None and f.status_receipt_conditional != f.conditional:
