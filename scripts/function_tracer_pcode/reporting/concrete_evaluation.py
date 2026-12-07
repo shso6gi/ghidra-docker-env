@@ -160,11 +160,8 @@ class PairFacts:
     status_receipt_premise_kinds: Tuple[str, ...] = ()
     result_occurrence_id: Optional[str] = None
     setting: Optional[Mapping[str, Any]] = None
-    #: Issue #348: the execution binding column (what the pair actually ran under), and
-    #: whether the result names the column at all (a child's result always does, ``null``
-    #: included; the supervisor's own TIMEOUT / ERROR result has no child output)
-    binding: Optional[Mapping[str, Any]] = None
-    binding_named: bool = False
+    #: Issue #348: the execution binding column (what the pair actually ran under)
+    binding: Any = None
     lane: Optional[str] = None
     lane_skipped: Optional[str] = None
     lane_external_proof_kind: Optional[str] = None
@@ -316,9 +313,8 @@ def read_pair_facts(record: PairOutcome, ground_truth_manifest: Any = None) -> P
     diagnostics = diagnostics if isinstance(diagnostics, Mapping) else {}
     setting = diagnostics.get("concrete_execution_setting")
     facts.setting = setting if isinstance(setting, Mapping) else None
-    binding = payload.get("concrete_execution_binding")
-    facts.binding = binding if isinstance(binding, Mapping) else None
-    facts.binding_named = "concrete_execution_binding" in payload
+    # kept as found: a value that is not a record is ``invalid`` (``binding_state``)
+    facts.binding = payload.get("concrete_execution_binding")
     producer = diagnostics.get("concrete_producer")
     if isinstance(producer, Mapping):
         facts.producer = producer
@@ -674,24 +670,28 @@ def setting_check(tree: Tree) -> Dict[str, Any]:
     inconsistent_examples: List[str] = []
     bindings: Counter = Counter()
     binding_examples: List[str] = []
-    expected_bindings: Dict[int, Optional[str]] = {}
+    expected_bindings: Dict[int, ExpectedBinding] = {}
     for key, record in tree.records.items():
         facts = tree.facts[key]
         run_manifest = tree.manifest_for(record)
         manifest = concrete_setting_of(run_manifest)
         declared = manifest["stages"]
-        if not facts.payload_read:
-            counts["no_result_payload"] += 1
-            continue
-        # Issue #348: the binding a v7 run launched the pair with, against the column
+        # Issue #348: every pair of a v7 run, with or without a result payload, against
+        # the binding the run launched it with (``binding_state``)
         if id(run_manifest) not in expected_bindings:
-            expected_bindings[id(run_manifest)] = expected_binding_digest(run_manifest)
+            expected_bindings[id(run_manifest)] = expected_binding(run_manifest)
         state = binding_state(
-            facts.binding, expected_bindings[id(run_manifest)], named=facts.binding_named,
+            expected_bindings[id(run_manifest)],
+            finalization=record.finalization,
+            target_binding=record.target_execution_binding_digest,
+            column=facts.binding if facts.payload_read else None,
         )
         bindings[state] += 1
         if state not in BINDING_OK_STATES and len(binding_examples) < 10:
             binding_examples.append(f"{state}: {'/'.join(key)}")
+        if not facts.payload_read:
+            counts["no_result_payload"] += 1
+            continue
         if facts.setting is None:
             counts["record_missing"] += 1
             continue
@@ -733,55 +733,113 @@ def setting_check(tree: Tree) -> Dict[str, Any]:
     }
 
 
-#: Issue #348: the execution binding of a result against its run (``setting_check``)
-BINDING_BOUND = "bound"  # the column is BOUND to the binding the v7 run launched it with
-BINDING_NOT_APPLICABLE = "not_applicable"  # a run before v7 (no binding)
-#: the supervisor's own terminal result (a deadline TIMEOUT, a durable ERROR): no child output,
-#: and the child checks its binding before any analysis, so no unbound analysis is in it
+#: Issue #348: one pair's execution binding against its run (``setting_check``).
+#:
+#: Each state is decided from an authority of its own, never from how a result payload
+#: happens to look: whether the run is a v7 run is the run manifest's own schema key
+#: (a manifest that names v7 but cannot be read is ``manifest_invalid``, never "before
+#: v7"); how the pair ended is the signed pair status's verified finalization
+#: (``pair_status_finalization``: ``resolved`` = the child's result was signed,
+#: ``durable`` = the supervisor's own deadline terminal); the binding the status was
+#: signed under is its signed target's; what the child ran under is the column.
+BINDING_BOUND = "bound"  # a signed child result, its target and its column the run's binding
+BINDING_NOT_APPLICABLE = "not_applicable"  # a run before v7 (its manifest names an older schema)
+#: the supervisor's own signed terminal (a deadline TIMEOUT) under the run's binding: no
+#: child result is adopted from it (a column the child printed anyway must still be the
+#: run's binding)
 BINDING_SUPERVISOR_TERMINAL = "supervisor_terminal"
-BINDING_MISSING = "missing"  # a v7 run's result without the column
+BINDING_MANIFEST_INVALID = "manifest_invalid"  # names v7 (or an unknown schema) but does not read
+BINDING_STATUS_UNVERIFIED = "status_unverified"  # no valid signed status (refused, INCOMPLETE, forged)
+BINDING_TARGET_OTHER = "target_other_binding"  # the signed target names another binding (or none)
+BINDING_MISSING = "missing"  # a signed child result whose payload or column is missing
 BINDING_INVALID = "invalid"  # the column does not validate
 BINDING_UNBOUND = "unbound"  # the column says the child was not given the binding
 BINDING_OTHER = "other_binding"  # the column names another binding than the run's
 BINDING_OK_STATES = frozenset({BINDING_BOUND, BINDING_NOT_APPLICABLE, BINDING_SUPERVISOR_TERMINAL})
 
 
-def expected_binding_digest(run_manifest: Mapping[str, str]) -> Optional[str]:
-    """The binding a v7 run manifest launches its pairs with (``None`` before v7 or
-    when the manifest does not describe one: ``binding_state`` then reports it)."""
+@dataclass(frozen=True)
+class ExpectedBinding:
+    """What a run manifest says about its pairs' binding: ``applies`` (a v7 run),
+    ``digest`` (``None`` when the manifest does not read: ``manifest_invalid``)."""
+
+    applies: bool
+    digest: Optional[str] = None
+    error: Optional[str] = None
+
+
+def expected_binding(run_manifest: Mapping[str, str]) -> ExpectedBinding:
+    """The binding a run manifest launches its pairs with.
+
+    Decided by the manifest's own ``analysis_config_schema``: absent or a schema before
+    v7 is a run without a binding; v7 must read and derive (anything else is an
+    unreadable v7 manifest); a schema this reader does not know is never taken as
+    "before v7".
+    """
     from scripts.function_tracer_pcode.reporting.execution_receipt import (
+        ANALYSIS_CONFIG_SCHEMA_KEY,
+        ANALYSIS_CONFIG_SCHEMAS_WITH_FAST_PATH,
         ANALYSIS_CONFIG_V7_SCHEMA,
         concrete_execution_binding_digest,
     )
 
-    config, _error = _analysis_config(run_manifest)
-    if config is None or config.get("schema") != ANALYSIS_CONFIG_V7_SCHEMA:
-        return None
-    return concrete_execution_binding_digest(config)
+    schema = run_manifest.get(ANALYSIS_CONFIG_SCHEMA_KEY)
+    if schema is not None and schema not in ANALYSIS_CONFIG_SCHEMAS_WITH_FAST_PATH:
+        return ExpectedBinding(True, None, f"unknown analysis config schema {schema!r}")
+    if schema != ANALYSIS_CONFIG_V7_SCHEMA:
+        return ExpectedBinding(False)
+    config, error = _analysis_config(run_manifest)
+    if config is None:
+        return ExpectedBinding(True, None, error)
+    if config.get("schema") != ANALYSIS_CONFIG_V7_SCHEMA:
+        return ExpectedBinding(True, None, "the v7 manifest reads as another schema")
+    try:
+        return ExpectedBinding(True, concrete_execution_binding_digest(config))
+    except (KeyError, TypeError, ValueError) as exc:
+        return ExpectedBinding(True, None, f"{type(exc).__name__}: {exc}")
+
+
+def expected_binding_digest(run_manifest: Mapping[str, str]) -> Optional[str]:
+    """The binding digest a v7 run manifest launches its pairs with, else ``None``."""
+    return expected_binding(run_manifest).digest
 
 
 def binding_state(
-    column: Optional[Mapping[str, Any]], expected: Optional[str], *, named: bool = True,
+    expected: ExpectedBinding, *, finalization: str, target_binding: Optional[str],
+    column: Any,
 ) -> str:
-    """One result's binding against its run (a run before v7 is ``not_applicable``; a result
-    that does not name the column at all is the supervisor's own terminal result)."""
+    """One pair's binding against its run (see the ``BINDING_*`` states above)."""
     from scripts.function_tracer_pcode.authority.decision.execution_binding import (
         STATE_BOUND,
         BindingRefused,
         validate_binding_record,
     )
+    from scripts.function_tracer_pcode.authority.decision.pair_status_authority import (
+        FINALIZATION_DURABLE,
+        FINALIZATION_RESOLVED,
+    )
 
-    if expected is None:
+    if not expected.applies:
         return BINDING_NOT_APPLICABLE
+    if expected.digest is None:
+        return BINDING_MANIFEST_INVALID
+    if finalization not in (FINALIZATION_RESOLVED, FINALIZATION_DURABLE):
+        return BINDING_STATUS_UNVERIFIED
+    if target_binding != expected.digest:
+        return BINDING_TARGET_OTHER
     if column is None:
-        return BINDING_MISSING if named else BINDING_SUPERVISOR_TERMINAL
+        if finalization == FINALIZATION_DURABLE:
+            return BINDING_SUPERVISOR_TERMINAL
+        return BINDING_MISSING
     try:
         record = validate_binding_record(column)
     except BindingRefused:
         return BINDING_INVALID
     if record["state"] != STATE_BOUND:
         return BINDING_UNBOUND
-    return BINDING_BOUND if record["binding_digest"] == expected else BINDING_OTHER
+    if record["binding_digest"] != expected.digest:
+        return BINDING_OTHER
+    return BINDING_SUPERVISOR_TERMINAL if finalization == FINALIZATION_DURABLE else BINDING_BOUND
 
 
 # --------------------------------------------------------------------------

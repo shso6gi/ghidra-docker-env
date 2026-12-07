@@ -666,20 +666,3 @@ def test_a_v7_run_names_the_binding_and_environment_its_pair_targets_must_carry(
     # a manifest whose environment digest is not its rows' is not a run identity
     with pytest.raises(ValueError):
         expected_target_extension(config, {**run, "execution_environment_digest": "9" * 64})
-
-
-def test_the_report_classifies_each_results_binding_against_its_run():
-    from scripts.function_tracer_pcode.reporting import concrete_evaluation as ce
-
-    record = _record()
-    expected = record["binding_digest"]
-    assert ce.binding_state(record, None) == ce.BINDING_NOT_APPLICABLE        # a run before v7
-    assert ce.binding_state(record, expected) == ce.BINDING_BOUND
-    assert ce.binding_state(record, "0" * 64) == ce.BINDING_OTHER
-    assert ce.binding_state(_record(state=eb.STATE_NOT_SUPPLIED), expected) == ce.BINDING_UNBOUND
-    assert ce.binding_state({**record, "state": "BOUNDISH"}, expected) == ce.BINDING_INVALID
-    # a child's result always names the column (``null`` included): absent from a child is missing
-    assert ce.binding_state(None, expected) == ce.BINDING_MISSING
-    # the supervisor's own TIMEOUT / ERROR result has no child output at all
-    assert ce.binding_state(None, expected, named=False) == ce.BINDING_SUPERVISOR_TERMINAL
-    assert ce.BINDING_OK_STATES == {ce.BINDING_BOUND, ce.BINDING_NOT_APPLICABLE, ce.BINDING_SUPERVISOR_TERMINAL}

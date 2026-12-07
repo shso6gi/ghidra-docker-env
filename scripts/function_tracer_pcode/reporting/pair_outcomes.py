@@ -124,6 +124,10 @@ class PairOutcome:
     # excuse something on the strength of how a pair ended reads this, never
     # the field above.
     finalization: str = FINALIZATION_UNVERIFIED
+    # Issue #348: the execution binding the status's target names (a v2 target),
+    # exactly as the file *claims*; it is the signed target's only when
+    # ``finalization`` is not ``unverified`` (the seal covers the target).
+    target_execution_binding_digest: Optional[str] = None
 
     @property
     def identical_input(self) -> bool:
@@ -233,6 +237,7 @@ def iter_pair_outcomes(root: Path) -> Iterator[PairOutcome]:
             finalization=pair_status_finalization(
                 payload, pair_status_path=status_path,
             ),
+            target_execution_binding_digest=_text(target, "concrete_execution_binding_digest"),
         )
 
 
