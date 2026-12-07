@@ -150,7 +150,16 @@ def test_the_module_cli_prints_the_values_then_the_arguments(capsys):
     ]
     # Issue #344 PR-B: the promotion setting (the runner writes off only)
     assert out[len(policy.MANIFEST_KEYS) + contracts] == "concrete_main_promotion=off"
-    assert out[len(policy.MANIFEST_KEYS) + contracts + 1:] == ["cli_arg=--concrete-replay-budget", "cli_arg=60"]
+    # Issue #348: the v7 identity fields, then the arguments (the stage's, then the binding's)
+    start = len(policy.MANIFEST_KEYS) + contracts + 1
+    identity = out[start: start + len(policy.IDENTITY_KEYS)]
+    assert [line.split("=", 1)[0] for line in identity] == list(policy.IDENTITY_KEYS)
+    arguments = out[start + len(policy.IDENTITY_KEYS):]
+    assert arguments[:2] == ["cli_arg=--concrete-replay-budget", "cli_arg=60"]
+    assert arguments[2:5] == [
+        "cli_arg=--concrete-main-promotion", "cli_arg=off", "cli_arg=--concrete-execution-binding",
+    ]
+    assert len(arguments) == 6
 
 
 def test_the_module_cli_exits_1_on_refusal(capsys):
@@ -373,7 +382,7 @@ def test_the_setting_reaches_the_pair_command(tmp_path, runner, timeout, stages,
 def test_the_runners_record_the_setting_before_the_config_digest(runner):
     source = (REPO_ROOT / runner).read_text(encoding="utf-8")
 
-    assert "analysis_config_schema=eqbench-analysis-config-v6" in source
+    assert "analysis_config_schema=eqbench-analysis-config-v7" in source
     assert source.index("$CONCRETE_MANIFEST_LINES") < source.index("--print-analysis-config-digest")
     resolve = source.index('validation_resolve_concrete_policy "$PYTHON_BIN"')
     assert source.index('validation_resolve_analysis_timeout_policy "$PYTHON_BIN"') < resolve

@@ -77,18 +77,23 @@ from scripts.function_tracer_pcode.authority.lifecycle.stream import (
     EventIntent,
     EventType,
 )
+# The reserve kept after R for the rest of ``finish`` (floor + a multiple of the
+# provisional replay): the values and their rule id are owned by the stage plan
+# (Issue #348), so they are part of the execution identity of the runs that use them.
+from scripts.function_tracer_pcode.concrete.stage_plan import (
+    FINALIZE_RESERVE_FLOOR_SECONDS,
+    FINALIZE_RESERVE_REPLAY_FACTOR,
+    reserve_seconds as _plan_reserve_seconds,
+)
 
 CONCRETE_PRODUCER_VERSION = "concrete-evidence-producer-v1"
 
-#: The floor of the time kept, after R, for the rest of ``finish`` (seconds).
-FINALIZE_RESERVE_FLOOR_SECONDS = 30.0
-#: The multiple of this pair's provisional replay kept for the work after R.  What
-#: follows R scales with the stream, as the replay does: on the heaviest finish of
-#: the stage-1 runs (dart/test N_B16/O_B13, profiled unloaded at main 49e632ad:
-#: finish 112 s) one replay took 1.8 s, the work after the hook point (Phase 7
-#: finalization 7.2 s, the projected reasons 3.9 s, the seal and the final replay)
-#: about 7-8 replays, and the result's emission about 8 more.
-FINALIZE_RESERVE_REPLAY_FACTOR = 10.0
+#: Why the reserve has these values (``concrete.stage_plan.RESERVE_RULE``): what follows
+#: R scales with the stream, as the replay does: on the heaviest finish of the stage-1
+#: runs (dart/test N_B16/O_B13, profiled unloaded at main 49e632ad: finish 112 s) one
+#: replay took 1.8 s, the work after the hook point (Phase 7 finalization 7.2 s, the
+#: projected reasons 3.9 s, the seal and the final replay) about 7-8 replays, and the
+#: result's emission about 8 more.
 
 
 class ProducerActivation(str, Enum):
@@ -154,8 +159,7 @@ def producer_activation(
 def finalize_reserve_seconds(provisional_replay_seconds: float) -> float:
     """The time kept after R for the rest of ``finish``: a floor, and a multiple of
     the provisional replay this pair took (the final replay repeats that work)."""
-    measured = max(0.0, float(provisional_replay_seconds))
-    return FINALIZE_RESERVE_FLOOR_SECONDS + FINALIZE_RESERVE_REPLAY_FACTOR * measured
+    return _plan_reserve_seconds(provisional_replay_seconds)
 
 
 def producer_budget(configured_seconds: float, remaining_seconds: float, reserve_seconds: float) -> float:

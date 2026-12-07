@@ -374,25 +374,12 @@ def _validate_pair_status_body(body: Mapping[str, Any]) -> None:
         raise ValueError("pair-status required authority field is empty")
     if body["child_returncode"] is not None and type(body["child_returncode"]) is not int:
         raise ValueError("pair-status child return code is invalid")
-    target = body["pair_execution_target"]
-    target_fields = {
-        "schema", "authority_kind", "sample_identity",
-        "output_sample_relative_path", "function_name", "left_binary_id",
-        "right_binary_id", "source_path", "source_sha256",
-        "left_binary_path", "left_binary_sha256", "right_binary_path",
-        "right_binary_sha256", "analysis_source_digest",
-        "analysis_config_digest", "target_digest",
-    }
-    if not isinstance(target, Mapping) or set(target) != target_fields:
-        raise ValueError("pair execution target schema differs")
-    target_body = {key: target[key] for key in target if key != "target_digest"}
-    if (
-        target["schema"] != "eqbench-pair-execution-target-v1"
-        or target["authority_kind"] != "PairExecutionTargetReceipt"
-        or any(type(target[field]) is not str or not target[field] for field in target_fields)
-        or target["target_digest"] != authority_digest(target_body)
-    ):
-        raise ValueError("pair execution target authority is invalid")
+    # Issue #348: v1 and v2 targets are both readable (the single owner of the schemas)
+    from scripts.function_tracer_pcode.authority.decision.pair_target import (
+        validate_pair_execution_target,
+    )
+
+    validate_pair_execution_target(body["pair_execution_target"])
     if status in PAIR_STATUS_DURABLE_SUPERVISOR_STATES and any(
         type(body.get(field)) is not str or not body[field]
         for field in PAIR_STATUS_DURABLE_FIELDS
@@ -539,6 +526,22 @@ def resume_disposition_should_skip(disposition: str, *, mode: str) -> bool:
     if disposition not in dispositions or mode not in {"NORMAL_RESUME", "ERROR_ONLY"}:
         raise ValueError("pair resume policy input is invalid")
     return mode == "NORMAL_RESUME" or disposition != "FAILED_INFRASTRUCTURE"
+
+
+#: The result payload's own seal, outside the preimage the signed status names.
+_RESULT_BUNDLE_FIELD = "canonical_result_finalization_bundle"
+
+
+def result_payload_preimage_digest(payload: Any) -> str | None:
+    """The preimage digest of a result payload (the payload without its own bundle):
+    the value a signed status names as ``canonical_result_payload_preimage_digest``
+    (Issue #348: reports read a pair log's result only when it is the signed one)."""
+
+    if not isinstance(payload, dict):
+        return None
+    return authority_digest({
+        key: value for key, value in payload.items() if key != _RESULT_BUNDLE_FIELD
+    })
 
 
 def pair_status_file_skip_decision(

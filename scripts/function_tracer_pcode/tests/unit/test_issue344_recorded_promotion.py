@@ -9,9 +9,14 @@ column and the reasons are the off ones; and the refusal names exactly the
 conditions this contract version cannot yet establish for the pair.  A pair with
 no decisive concrete evidence is not judged at all.
 
-The replay has no JVM, so the manifest's Ghidra component is ``unavailable`` and
-``PREMISE_MANIFEST_CONSISTENT`` is not established (fail closed) -- part of the
-pinned refusal.  Needs the z3 CLI, like the recorded corpus (fails, never skips).
+Issue #348: the manifest's Ghidra component is the *installed* version (read from
+``application.properties``, no JVM), so the replays run against a pinned installation
+(``INSTALLED_GHIDRA``, the version the recorded evidence names): the result does not
+depend on whether the host has Ghidra.  ``PREMISE_MANIFEST_CONSISTENT`` is then
+established (the evidence's versions are the manifest's); ``PREMISE_MANIFEST_IN_IDENTITY``
+stays unchecked (PR-B).  A control replays one pair with no installation, where the
+component is ``unavailable`` and consistency is refused (fail closed).  Needs the z3 CLI,
+like the recorded corpus (fails, never skips).
 """
 
 from __future__ import annotations
@@ -32,12 +37,27 @@ FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "pcode_concrete"
 WORKER = "scripts.function_tracer_pcode.tests.fixtures.pcode.replay_worker"
 BUDGET_SECONDS = 600
 
+#: the installed Ghidra version the replays run against (the recorded evidence's version)
+INSTALLED_GHIDRA = "12.0.1"
+
 #: what every refusal of contract v1 names (no production means yet)
 ALWAYS_MISSING = {
     "DECLARATIONS_ADMITTED_FOR_MAIN", "INPUT_SOURCE_VALID", "INPUT_SURFACE_VERIFIED",
-    "OBSERVATION_VERIFIED_RANGE", "PREMISE_MANIFEST_CONSISTENT", "PREMISE_MANIFEST_IN_IDENTITY",
+    "OBSERVATION_VERIFIED_RANGE", "PREMISE_MANIFEST_IN_IDENTITY",
     "RELIANCE_FOUR_LAYERS",
 }
+
+
+@pytest.fixture
+def installed_ghidra(tmp_path, monkeypatch):
+    """Pin the installation the replay worker reads (it inherits the environment)."""
+    install = tmp_path / "ghidra"
+    (install / "Ghidra").mkdir(parents=True)
+    (install / "Ghidra" / "application.properties").write_text(
+        f"application.version={INSTALLED_GHIDRA}\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(install))
+    return install
 #: case -> the judgment on (``None``: nothing judged) and the conditions it names beyond ALWAYS_MISSING
 EXPECTED = {
     "barthe_f_N_B8_O_B1": None,
@@ -66,7 +86,7 @@ def test_the_fixture_set_is_the_recorded_one():
 
 
 @pytest.mark.parametrize("case", sorted(EXPECTED))
-def test_promotion_on_promotes_no_recorded_pair_and_names_its_refusal(case):
+def test_promotion_on_promotes_no_recorded_pair_and_names_its_refusal(case, installed_ghidra):
     if shutil.which("z3") is None:
         raise AssertionError("the recorded promotion replay needs the z3 CLI on PATH")
     off, on = _replay(case, "off"), _replay(case, "on")
@@ -97,3 +117,13 @@ def test_promotion_on_promotes_no_recorded_pair_and_names_its_refusal(case):
             assert record["lane"] == "CONDITIONAL"
             assert record["promotion"]["judgment"] == "REFUSED"
             assert record["promotion"]["authority_digest"] == promotion["authority_digest"]
+
+
+def test_without_an_installation_the_manifest_is_not_consistent(tmp_path, monkeypatch):
+    """Control: no installation -> the Ghidra component is ``unavailable`` -> refused too."""
+    if shutil.which("z3") is None:
+        raise AssertionError("the recorded promotion replay needs the z3 CLI on PATH")
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(tmp_path / "no-ghidra"))
+    case = "loopmult10_foo_N_B1_O_B1"
+    judgment = _replay(case, "on")["payload"]["diagnostics"]["concrete_promotion"]["judgment"]
+    assert set(judgment["missing"]) == ALWAYS_MISSING | EXPECTED[case] | {"PREMISE_MANIFEST_CONSISTENT"}

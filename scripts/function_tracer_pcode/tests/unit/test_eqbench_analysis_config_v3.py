@@ -99,9 +99,10 @@ def test_normalizing_a_v3_config_does_not_erase_the_mode():
     pytest.param(
         # v4 is known since Issue #106 PR-106-B (the runner's analysis
         # deadline), v5 since eval plan v2 PR-B (the FT_* knobs) and v6 since
-        # Issue #323 (the concrete-execution setting); the next unused schema
-        # is the unknown one.
-        dict(BASE_RUN, analysis_config_schema="eqbench-analysis-config-v7",
+        # Issue #323 (the concrete-execution setting), v7 since Issue #348 (the
+        # concrete stage plan, promotion setting and decision contract); the next
+        # unused schema is the unknown one.
+        dict(BASE_RUN, analysis_config_schema="eqbench-analysis-config-v8",
              identical_fast_path="1"),
         "unknown analysis config schema", id="unknown-schema",
     ),

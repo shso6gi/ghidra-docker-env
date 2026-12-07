@@ -459,7 +459,7 @@ never the unconditional verdict) is set per run:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `EQBENCH_CONCRETE_STAGES` | `witness_replay` | comma-separated stages from `checker.concrete_replay.CONCRETE_STAGES`; `none` turns concrete execution off |
+| `EQBENCH_CONCRETE_STAGES` | `witness_replay` | comma-separated stages from `concrete.stage_plan.CONCRETE_STAGES`; `none` turns concrete execution off |
 | `EQBENCH_CONCRETE_BUDGET` | `60` | seconds of concrete execution per pair (never past the analysis deadline) |
 
 The Eq, Neq and subset runners resolve both with one rule
@@ -471,11 +471,56 @@ with a warning). Every pair gets the CLI flags of the *effective* setting
 (`--concrete-replay-budget N` or `--no-concrete-replay`). `run_manifest.txt` records the
 requested and effective values (`concrete_stages_requested`, `concrete_budget_requested`,
 `concrete_stages`, `concrete_budget`, `concrete_inactive_reason`); the effective stages and
-budget are part of the analysis config identity
-(`analysis_config_schema=eqbench-analysis-config-v6`, never projected onto v5), so runs
-with different concrete settings never reuse each other's pair statuses. Each pair's
-result JSON carries the setting it actually ran under in
-`diagnostics.concrete_execution_setting` (a diagnostic, never a verdict input).
+budget are part of the analysis config identity, so runs with different concrete settings
+never reuse each other's pair statuses. Each pair's result JSON carries the setting it
+actually ran under in `diagnostics.concrete_execution_setting` (a diagnostic, never a
+verdict input; ERROR results carry it too).
+
+#### Execution identity v7 (Issue #348)
+
+`analysis_config_schema=eqbench-analysis-config-v7` (never projected onto v6) binds, besides
+the v6 stages and budget:
+
+- the **concrete stage plan** (`concrete/stage_plan.py`, the single owner): stages in order,
+  `concrete_execution_mode` (`production`: D3, the replay runs only when the main verdict
+  would be UNKNOWN), `concrete_early_exit_rule`, `concrete_reserve_rule` (the reserve kept
+  after the stages, #340 owns its values), `concrete_run_time_limit_seconds`,
+  `concrete_step_limit`, `concrete_input_generation_rules`, and their
+  `concrete_stage_plan_digest` (recomputed from the fields when read);
+- `concrete_main_promotion` (the runners still refuse `on`);
+- the **decision contract** (`authority/decision/decision_contract.py`):
+  `concrete_decision_contract_digest` names every version and table a concrete NOT_EQ's
+  evidence, contract record, promotion judgment and contradiction record depend on (the
+  research premise manifest, `research_premise_manifest_digest`, with the installed Ghidra
+  version read from `application.properties`; the guard registry; the requirement,
+  coverage and open-hazard tables; the record schemas). A unit test scans the concrete
+  modules and fails on a version constant the descriptor does not register.
+
+The run manifest also records `execution_environment_digest` (tool versions, cgroup
+limits, the evaluation wrapper's fingerprint). Every pair target
+(`eqbench-pair-execution-target-v2`, `authority/decision/pair_target.py`) names the
+**execution binding** derived from the v7 config (stage plan, promotion, contract) and the
+environment digest. The binding is checked twice: the pair child rebuilds it from what it
+actually parsed and its own descriptor before any analysis, and ends without a result (exit
+78) on a mismatch, an unreadable descriptor or a JVM that is not the installed Ghidra; the
+classifier reads the target once, signs that same object, and signs a resolved result only
+when its `concrete_execution_binding` column (fixed bound, never truncated, on every result)
+is `BOUND` to that target's binding and, for any outcome but a pre-JVM startup ERROR, its JVM
+was checked (`MATCH`). A pair refused either way has no signed status, is INCOMPLETE, and is
+rescheduled by a resume (the runner runs its supervisor in canonical-result mode, so a child
+that ends without a valid result is never signed; only a deadline gives a signed TIMEOUT).
+The evaluation report's `execution_bindings` reads each state from its own authority: the run
+manifest's schema key (an unreadable v7 manifest is `manifest_invalid`), the signed status's
+verified ending (`supervisor_terminal` only for a signed deadline terminal; a signed child
+result without its column is `missing`; an unsigned status is `status_unverified`), the
+signed target's binding (`target_other_binding`), then the column.
+
+A v7 run reuses a pair only under its exact target: the source digest is always required
+(no cross-checkout compatibility), and no function-summary or ERROR-only summary reuse. A
+FULL run, and a v7 run with promotion on, another mode or a rerun manifest, is admitted only
+into a fresh directory or a resume of the same identity (config, source and environment).
+Trees of v6 and older stay readable by the reports and the chain verifier but are never
+reused by a v7 run.
 
 `python3 -B -m scripts.function_tracer_pcode.reporting.concrete_evaluation --baseline <OFF
 tree> --treatment <ON tree> [--json R] [--pairs P.tsv] [--spared S.tsv] [--allow-difference NAME ...]`
@@ -527,9 +572,9 @@ declarations and the EQ side instead of reading them from the record.
 Promotion of a concrete counterexample to the main verdict (Issue #344 PR-B,
 `authority/decision/not_eq_promotion.py`) is **off** by default (`--concrete-main-promotion
 off`). The runners refuse `EQBENCH_CONCRETE_MAIN_PROMOTION=on` before any pair runs (exit 1):
-binding the setting into the execution identity (E6) is only a precondition, an evaluation run
-with it on needs the plan v2.3 §3.2 start conditions and the user's approval, and production
-promotion is E7. With it on (CLI / recorded replay / unit only), the record R left in the sealed
+the setting is part of the execution identity (v7, Issue #348), but that is only a
+precondition; an evaluation run with it on needs the plan v2.3 §3.2 start conditions and the
+user's approval, and production promotion is E7. With it on (CLI / recorded replay / unit only), the record R left in the sealed
 stream is judged after the seal and before the decision: it becomes a `CONCRETE_COUNTEREXAMPLE`
 receipt only when every condition the contract version requires is `ESTABLISHED` (the one
 requirement set, `PROMOTION_REQUIRED_CONDITIONS`), every residual assumption is covered by

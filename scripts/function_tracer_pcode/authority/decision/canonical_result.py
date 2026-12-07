@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, Optional
 
 from scripts.function_tracer_pcode.authority.process import checkpoint_vocabulary as vocabulary
 from scripts.function_tracer_pcode.authority.process import store_layout as layout
@@ -1336,12 +1336,25 @@ def classify_pair_status(
     execution_nonce: str, supervisor_signing_key_id: str,
     supervisor_signing_key_file: Path, worker_signing_key_id: str,
     worker_signing_key_file: Path,
+    load_pair_execution_target: Optional[Callable[[], Mapping[str, Any]]] = None,
 ) -> Mapping[str, Any]:
     """supervisor の projection を、durable な store から同じ判断で作り直して照合する。
 
     projection の field は supervisor と同じ ``terminal_projection`` で作った
     ものと完全に一致しなければならない（分類器は条件を写さず、同じ関数で
-    再検証する）。分類器に固有なのは pair log との照合と conditional 列だけ。
+    再検証する）。分類器に固有なのは pair log との照合と conditional 列と、
+    Issue #348 の execution binding の照合: 子の結果（RESOLVED）は、署名する
+    pair execution target（``load_pair_execution_target`` が読む）の binding で計算したもの（B 列の記録が ``BOUND`` で、
+    digest が target のもの）でなければ署名しない（``BindingRefused``）。supervisor が
+    決めた TIMEOUT / ERROR は子の結果を持たない（子の照合は解析の前にあり、外れた子は
+    結果も解析も残さない）。
+
+    署名する production の入口（``main`` の ``--classify-pair-log``）は、署名する target の
+    読み手を必ず渡す。target は projection の照合の後に **1 度だけ** 読み（採用できない
+    projection の診断は従来どおり target より先に出る）、検証した写しを照合に使い、同じ写しを
+    ``pair_execution_target`` として返す（呼び出し側はそれをそのまま署名し、読み直さない:
+    照合したものと署名するものが別の読み取りにならない）。渡さない呼び出し（supervisor の
+    判断だけを確かめる test harness）は署名しないので、binding の照合も行わない。
     """
     from scripts.function_tracer_pcode.authority.process.supervisor import (
         DurableCheckpointStore,
@@ -1391,9 +1404,23 @@ def classify_pair_status(
             f"{status} projection does not join the durable terminal authority"
         )
     conditional: Mapping[str, Any] = {}
+    # Issue #348: the target is read **once**, after the projection checks; the binding is
+    # checked against that object and the same object is what the caller signs (returned
+    # as ``pair_execution_target``), so what was checked is what is signed.
+    target: Optional[Mapping[str, Any]] = None
+    if load_pair_execution_target is not None:
+        target = _frozen_pair_execution_target(load_pair_execution_target())
     if status == "RESOLVED":
         envelope = authority.envelope
         _require_logged_result(log_path, envelope)
+        from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+            verify_record_against_target,
+        )
+
+        if target is not None:
+            verify_record_against_target(
+                envelope.payload, target, outcome=envelope.outcome.value,
+            )
         conditional = conditional_pair_status_projection(
             envelope.payload,
             result_occurrence_id=expected["result_occurrence_id"],
@@ -1410,7 +1437,22 @@ def classify_pair_status(
         **conditional,
         "supervisor_status": status,
         "supervisor_projection_digest": projection_digest,
+        **({} if target is None else {"pair_execution_target": target}),
     }
+
+
+def _frozen_pair_execution_target(loaded: Any) -> Mapping[str, Any]:
+    """A private, validated copy of the target the caller loaded (Issue #348): later
+    changes to the loaded object (or the file) cannot reach what is checked and signed."""
+    from scripts.function_tracer_pcode.authority.decision.pair_target import (
+        validate_pair_execution_target,
+    )
+
+    target = json.loads(json.dumps(loaded, sort_keys=True))
+    if not isinstance(target, dict):
+        raise ValueError("pair execution target is not an object")
+    validate_pair_execution_target(target)
+    return target
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -1454,6 +1496,9 @@ def main(arguments: list[str] | None = None) -> int:
     )):
         parser.error("pair classification requires log and durable authority inputs")
     try:
+        def load_target() -> Mapping[str, Any]:
+            return json.loads(Path(args.pair_execution_target_file).read_text(encoding="utf-8"))
+
         status = classify_pair_status(
             Path(args.classify_pair_log), Path(args.supervisor_projection),
             checkpoint_root=Path(args.checkpoint_root),
@@ -1462,10 +1507,11 @@ def main(arguments: list[str] | None = None) -> int:
             supervisor_signing_key_file=Path(args.supervisor_signing_key_file),
             worker_signing_key_id=args.worker_signing_key_id,
             worker_signing_key_file=Path(args.worker_signing_key_file),
+            load_pair_execution_target=load_target,
         )
-        target = json.loads(Path(args.pair_execution_target_file).read_text(encoding="utf-8"))
+        # the target the classifier checked, as it checked it (never read again here)
         sealed_status = seal_pair_status(
-            {**status, "pair_execution_target": target},
+            status,
             private_key_path=Path(args.pair_status_signing_private_key_file),
             public_key_path=Path(args.pair_status_verification_key_file),
         )

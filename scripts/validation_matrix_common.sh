@@ -124,6 +124,51 @@ validation_resolve_concrete_policy() {
         echo "Error: the concrete policy printed no effective values" >&2
         return 1
     fi
+    # Issue #348: the binding digest the children are launched with (checked against the
+    # one derived from the run manifest's v7 config: validation_bind_concrete_identity)
+    CONCRETE_EXECUTION_BINDING_DIGEST=""
+    local index
+    for ((index = 0; index + 1 < ${#CONCRETE_CLI_ARGS[@]}; index++)); do
+        if [[ "${CONCRETE_CLI_ARGS[$index]}" == "--concrete-execution-binding" ]]; then
+            CONCRETE_EXECUTION_BINDING_DIGEST="${CONCRETE_CLI_ARGS[$((index + 1))]}"
+        fi
+    done
+    if [[ ! "$CONCRETE_EXECUTION_BINDING_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "Error: the concrete policy printed no execution binding" >&2
+        return 1
+    fi
+}
+
+# Issue #348: after the candidate run manifest (with analysis_config_digest) is written,
+# append the execution environment digest and check that the binding the children get
+# is the one the v7 config describes.  Sets EXECUTION_ENVIRONMENT_DIGEST and
+# SUMMARY_REUSE_PERMITTED (0 for v7: no summary-based reuse).
+validation_bind_concrete_identity() {
+    local python_bin="$1" manifest derived
+    manifest="$(realpath -m "$2")"
+    [[ "$python_bin" != */* || "$python_bin" == /* ]] || python_bin="$PWD/$python_bin"
+    EXECUTION_ENVIRONMENT_DIGEST="$(cd "$_VALIDATION_REPO_ROOT" && "$python_bin" -B -m \
+        scripts.function_tracer_pcode.reporting.execution_receipt \
+        --run-manifest "$manifest" --print-execution-environment-digest)" || {
+        echo "Error: could not compute the execution environment digest" >&2
+        return 1
+    }
+    printf 'execution_environment_digest=%s\n' "$EXECUTION_ENVIRONMENT_DIGEST" >> "$manifest"
+    derived="$(cd "$_VALIDATION_REPO_ROOT" && "$python_bin" -B -m \
+        scripts.function_tracer_pcode.reporting.execution_receipt \
+        --run-manifest "$manifest" --print-concrete-execution-binding-digest)" || {
+        echo "Error: could not derive the execution binding from the run manifest" >&2
+        return 1
+    }
+    if [[ "$derived" != "${CONCRETE_EXECUTION_BINDING_DIGEST-}" ]]; then
+        echo "Error: the execution binding of the run manifest ($derived) is not the one the" \
+            "children would be given (${CONCRETE_EXECUTION_BINDING_DIGEST-})" >&2
+        return 1
+    fi
+    SUMMARY_REUSE_PERMITTED="$(cd "$_VALIDATION_REPO_ROOT" && "$python_bin" -B -m \
+        scripts.function_tracer_pcode.reporting.execution_receipt \
+        --run-manifest "$manifest" --print-summary-reuse-permitted)" || return 1
+    [[ "$SUMMARY_REUSE_PERMITTED" =~ ^[01]$ ]] || return 1
 }
 
 _VALIDATION_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -167,14 +212,21 @@ validation_refuse_narrowed_full_scope() {
 # exit する。
 #   validation_admit_full_scope_output <python_bin> <output_dir> <candidate_manifest>
 validation_admit_full_scope_output() {
-    local python_bin="$1" output_dir="$2" candidate="$3" line decision reason status=0
+    local python_bin="$1" output_dir="$2" candidate="$3" rerun_given="${4:-0}"
+    local line decision reason status=0
     [[ "$python_bin" != */* || "$python_bin" == /* ]] || python_bin="$PWD/$python_bin"
     line="$(cd "$_VALIDATION_REPO_ROOT" && "$python_bin" -B -m \
         scripts.function_tracer_pcode.reporting.execution_receipt \
         --repo-root "$_VALIDATION_REPO_ROOT" --full-scope-output-admission \
+        --rerun-manifest-given "$rerun_given" \
         --output-dir "$output_dir" --run-manifest "$candidate" 2>&1)" || status=$?
     decision="${line%%$'\t'*}"
     reason="${line#*$'\t'}"
+    # Issue #348: a run that is neither FULL nor a strict v7 run needs no admission
+    if (( status == 0 )) && [[ "$decision" == NOT_REQUIRED ]]; then
+        VALIDATION_OUTPUT_ADMISSION="$decision"
+        return 0
+    fi
     if (( status != 0 )) || [[ "$decision" != FRESH && "$decision" != SAME_IDENTITY_RESUME ]]; then
         echo "Error: FULL-scope output directory refused; nothing was written to it: $output_dir" >&2
         echo "Reason: $(printf '%s\n' "${reason:-exit $status}" | tail -n 1)" >&2

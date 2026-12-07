@@ -183,8 +183,10 @@ def test_admission_refuses_a_candidate_that_is_not_the_current_source(tmp_path, 
 
 
 def test_admission_applies_to_full_scopes_only(tmp_path, current_source):
-    with pytest.raises(ValueError):
-        _admission(tmp_path, tmp_path / "x", current_source, run_scope="REPRESENTATIVE")
+    # Issue #348: a run that needs no admission is told so (it used to be a ValueError);
+    # a REPRESENTATIVE production run of this manifest's schema needs none
+    kind, _reason = _admission(tmp_path, tmp_path / "x", current_source, run_scope="REPRESENTATIVE")
+    assert kind == er.OUTPUT_ADMISSION_NOT_REQUIRED
 
 
 def test_full_scope_gets_no_cross_identity_resume_compatibility(tmp_path, current_source):

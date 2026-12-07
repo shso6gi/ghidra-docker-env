@@ -15,7 +15,7 @@ runner（Eq / Neq の matrix、固定 subset）が pair へ渡す具体実行の
 解析の期限                   `runner_timeout_policy` が解決した `analysis_timeout_enabled`
 ============================ =========================================================================
 
-* 具体実行は解析の期限の中でだけ走る（`authority.decision.conditional_lane._concrete_lane_budget`）。
+* 具体実行は解析の期限の中でだけ走る（`authority.decision.concrete_producer` の予算: 期限の残りから予約を引いた値を超えない）。
   期限が無いとき、段を **明示的に** 要求していれば `ConcretePolicyError`（runner は pair を始めずに
   exit 1）。既定のままなら有効な段は無し（``no_analysis_deadline``）として記録し、警告を出す。
 * 記録と identity は **実際に有効な** 値で作る。有効な段が無ければ CLI には無効の flag を渡し、
@@ -25,6 +25,16 @@ runner（Eq / Neq の matrix、固定 subset）が pair へ渡す具体実行の
 記録（`manifest_fields`）: run manifest / subset manifest へ書く key の唯一の一覧。
 `concrete_stages` と `concrete_budget` は解析の設定の identity（`execution_receipt` の
 analysis config v6）にも入る。
+
+Issue #348（E6、identity v7）: 実効の段の計画（`concrete.stage_plan`: 段・mode・early exit・
+予算・予約の規則・上限・入力生成規則）、昇格の設定、判定契約の記述子
+（`authority.decision.decision_contract`）を `identity_fields` で run manifest に書き、
+analysis config v7 がそれを読む。pair の子には、計画の引数・昇格の設定と、それらから作った
+execution binding の digest（`--concrete-execution-binding`）を渡す。子は自分で binding を
+作り直して照合し、分類器は署名する pair target の binding と照合する。runner が記述子を読めない
+（install の Ghidra の版が読めない）ときは ``concrete_decision_contract_available=0`` と記録して
+警告する。その binding で起動された子は、自分の binding と一致しないので結果を出さずに終わる
+（照合の正本は子と分類器。runner はそれを先取りしない）。
 
 結果の契約の宣言（`result_contract_fields`、Issue #344）: この code が NOT_EQ に書く契約記録の版を、
 pair を始める **前に** run manifest へ書く（``result_contract_not_eq``）。評価レポートは、結果の中身
@@ -39,7 +49,7 @@ import argparse
 import sys
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 from scripts.function_tracer_pcode.checker.concrete_replay import (
     CONCRETE_STAGES,
@@ -82,13 +92,43 @@ MANIFEST_KEYS: Tuple[str, ...] = (
 #: 具体実行の主判定への昇格の設定の key（run manifest。runner は ``off`` しか書かない）
 KEY_MAIN_PROMOTION = "concrete_main_promotion"
 PROMOTION_KEYS: Tuple[str, ...] = (KEY_MAIN_PROMOTION,)
-#: runner が ``on`` を拒否する理由（Issue #344、計画 v2 §4.4 の 3 区別）
+#: runner が ``on`` を拒否する理由（Issue #344、計画 v2 §4.4 の 3 区別）。Issue #348 で設定は
+#: execution identity（analysis config v7・execution binding）に入ったが、それだけでは on を
+#: 許可しない。
 PROMOTION_ON_REFUSAL = (
-    f"{PROMOTION_VARIABLE}=on is refused before any pair runs: the promotion setting is not part "
-    "of the run's execution identity yet (E6), and even with it bound an evaluation run with "
-    "promotion on starts only after the v2.3 §3.2 start conditions and the user's approval; "
-    "production promotion is E7. Use off (the default)."
+    f"{PROMOTION_VARIABLE}=on is refused before any pair runs. The promotion setting is part "
+    "of the run's execution identity (Issue #348), but an evaluation run with promotion on "
+    "starts only after every start condition of the concrete-execution plan v2.3 §3.2 holds "
+    "and the user approves that run; production promotion is E7. Use off (the default)."
 )
+
+#: Issue #348: analysis config v7 の項目（run manifest の key も同じ名前）
+KEY_EXECUTION_MODE = "concrete_execution_mode"
+KEY_RUN_TIME_LIMIT = "concrete_run_time_limit_seconds"
+KEY_STEP_LIMIT = "concrete_step_limit"
+KEY_RESERVE_RULE = "concrete_reserve_rule"
+KEY_EARLY_EXIT_RULE = "concrete_early_exit_rule"
+KEY_INPUT_GENERATION_RULES = "concrete_input_generation_rules"
+KEY_STAGE_PLAN_DIGEST = "concrete_stage_plan_digest"
+KEY_DECISION_CONTRACT_DIGEST = "concrete_decision_contract_digest"
+KEY_PREMISE_MANIFEST_DIGEST = "research_premise_manifest_digest"
+#: 記述子のすべての部品が読めたか（``1`` / ``0``。identity ではなく、実 run の可否の記録）
+KEY_DECISION_CONTRACT_AVAILABLE = "concrete_decision_contract_available"
+IDENTITY_KEYS: Tuple[str, ...] = (
+    KEY_EXECUTION_MODE,
+    KEY_RUN_TIME_LIMIT,
+    KEY_STEP_LIMIT,
+    KEY_RESERVE_RULE,
+    KEY_EARLY_EXIT_RULE,
+    KEY_INPUT_GENERATION_RULES,
+    KEY_STAGE_PLAN_DIGEST,
+    KEY_DECISION_CONTRACT_DIGEST,
+    KEY_PREMISE_MANIFEST_DIGEST,
+    KEY_DECISION_CONTRACT_AVAILABLE,
+)
+#: 子へ binding の期待値を渡す flag
+BINDING_FLAG = "--concrete-execution-binding"
+PROMOTION_FLAG = "--concrete-main-promotion"
 
 #: 結果の契約の宣言の key（run manifest。`MANIFEST_KEYS` = 設定とは別）
 KEY_RESULT_CONTRACT_NOT_EQ = "result_contract_not_eq"
@@ -164,6 +204,13 @@ class RunnerConcretePolicy:
             args.append(_WITNESS_REPLAY_OFF_FLAG)
         return tuple(args)
 
+    def stage_plan(self):
+        """The effective stage plan (``concrete.stage_plan``, Issue #348)."""
+
+        from scripts.function_tracer_pcode.concrete.stage_plan import build_stage_plan
+
+        return build_stage_plan(stages=self.stages, budget_seconds=self.budget)
+
     def manifest_fields(self) -> Dict[str, str]:
         return {
             KEY_STAGES_REQUESTED: stages_text(self.requested_stages),
@@ -172,6 +219,56 @@ class RunnerConcretePolicy:
             KEY_BUDGET: seconds_text(self.budget) if self.stages else NO_BUDGET,
             KEY_INACTIVE_REASON: self.inactive_reason or ACTIVE,
         }
+
+
+@dataclass(frozen=True)
+class RunnerConcreteIdentity:
+    """The v7 identity a run launches its pairs with (Issue #348)."""
+
+    plan: Any
+    main_promotion: str
+    contract: Any
+    binding_digest: str
+
+    def identity_fields(self) -> Dict[str, str]:
+        """Run manifest lines read by analysis config v7 (plus the availability row)."""
+
+        plan = self.plan
+        return {
+            KEY_EXECUTION_MODE: plan.mode,
+            KEY_RUN_TIME_LIMIT: plan.run_time_limit_seconds,
+            KEY_STEP_LIMIT: str(plan.step_limit),
+            KEY_RESERVE_RULE: plan.reserve_rule,
+            KEY_EARLY_EXIT_RULE: plan.early_exit_rule,
+            KEY_INPUT_GENERATION_RULES: plan.input_generation_rules,
+            KEY_STAGE_PLAN_DIGEST: plan.digest,
+            KEY_DECISION_CONTRACT_DIGEST: self.contract.digest,
+            KEY_PREMISE_MANIFEST_DIGEST: self.contract.premise_manifest_digest,
+            KEY_DECISION_CONTRACT_AVAILABLE: "1" if self.contract.available else "0",
+        }
+
+    def cli_args(self) -> Tuple[str, ...]:
+        """What the pair child needs to rebuild and check the binding."""
+
+        return (PROMOTION_FLAG, self.main_promotion, BINDING_FLAG, self.binding_digest)
+
+
+def resolve_runner_concrete_identity(
+    policy: "RunnerConcretePolicy", main_promotion: str, *, contract: Any = None,
+) -> RunnerConcreteIdentity:
+    """The plan, promotion setting and decision contract of a run, and their binding."""
+
+    from scripts.function_tracer_pcode.authority.decision.decision_contract import (
+        production_decision_contract,
+    )
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        build_execution_binding,
+    )
+
+    plan = policy.stage_plan()
+    contract = production_decision_contract() if contract is None else contract
+    binding = build_execution_binding(plan=plan, main_promotion=main_promotion, contract=contract)
+    return RunnerConcreteIdentity(plan, main_promotion, contract, binding.digest)
 
 
 def resolve_main_promotion(raw: Optional[str]) -> str:
@@ -269,14 +366,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ConcretePolicyError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    identity = resolve_runner_concrete_identity(policy, promotion)
     if warning:
         print(warning, file=sys.stderr)
+    if not identity.contract.available:
+        print(
+            f"Warning: the concrete decision contract cannot be read here (the installed Ghidra "
+            f"version is unavailable): recorded as {KEY_DECISION_CONTRACT_AVAILABLE}=0. A pair "
+            "child that reads another contract does not match this binding and ends without a result.",
+            file=sys.stderr,
+        )
     for key, value in policy.manifest_fields().items():
         print(f"{key}={value}")
     for key, value in result_contract_fields().items():
         print(f"{key}={value}")
     print(f"{KEY_MAIN_PROMOTION}={promotion}")
-    for value in policy.cli_args():
+    for key, value in identity.identity_fields().items():
+        print(f"{key}={value}")
+    for value in (*policy.cli_args(), *identity.cli_args()):
         print(f"cli_arg={value}")
     return 0
 

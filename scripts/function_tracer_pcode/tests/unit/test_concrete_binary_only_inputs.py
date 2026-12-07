@@ -27,6 +27,8 @@ ALLOWED_EXTERNAL = {
     "fractions", "math", "struct",
     # the identity of a replayed witness (concrete.replay)
     "hashlib",
+    # Issue #348: the canonical seconds of the concrete stage plan (concrete.stage_plan)
+    "decimal", "json",
 }
 FORBIDDEN_TEXT = (
     "qemu", "ubsan", "ground_truth", "eqbench", "newv", "/eq/", "/neq/", "expected_verdict",

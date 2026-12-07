@@ -41,12 +41,19 @@ from scripts.function_tracer_pcode.proof.concrete_counterexample import (
 )
 
 #: The stages of concrete execution a run can enable (Issue #323, C4).  The
-#: runner's setting (``reporting.runner_concrete_policy``), the analysis config
-#: identity and the per-pair record all name stages from this table, in this
-#: order.  C4 has one stage: replaying the solver's witnesses (#18 C2).  A new
-#: stage (C5: fixed-input search) is one more entry here plus its CLI flags.
-STAGE_WITNESS_REPLAY = "witness_replay"
-CONCRETE_STAGES: Tuple[str, ...] = (STAGE_WITNESS_REPLAY,)
+#: registry and its order are owned by the stage plan (``concrete.stage_plan``,
+#: Issue #348); the runner's setting, the analysis config identity and the
+#: per-pair record all name stages from it.  A new stage (C5: fixed-input search)
+#: is one more entry there plus its CLI flags.
+from scripts.function_tracer_pcode.concrete.stage_plan import (
+    CONCRETE_STAGES,
+    DEFAULT_RUN_TIME_LIMIT_SECONDS,
+    DEFAULT_STEP_LIMIT,
+    MODE_PRODUCTION,
+    STAGE_WITNESS_REPLAY,
+    ConcreteStagePlan,
+    effective_stage_plan,
+)
 
 #: Schema of the per-pair record of the concrete-execution setting
 #: (``diagnostics.concrete_execution_setting``).
@@ -66,8 +73,8 @@ class ConcreteReplayOptions:
     """
 
     budget_seconds: float = 60.0
-    run_time_limit_seconds: float = 20.0
-    step_limit: int = 300_000
+    run_time_limit_seconds: float = float(DEFAULT_RUN_TIME_LIMIT_SECONDS)
+    step_limit: int = DEFAULT_STEP_LIMIT
     #: Issue #344 (E5 PR-B): whether a concrete counterexample may be promoted to the
     #: main verdict (``off`` by default; the runners refuse ``on`` before any pair runs)
     main_promotion: str = "off"
@@ -75,6 +82,35 @@ class ConcreteReplayOptions:
     def __post_init__(self) -> None:
         if self.main_promotion not in ("off", "on"):
             raise ValueError("concrete main promotion is 'off' or 'on'")
+
+
+def concrete_stage_plan(
+    options: Optional[ConcreteReplayOptions],
+    analysis_deadline_seconds: Optional[float],
+) -> ConcreteStagePlan:
+    """The stage plan these options actually run (Issue #348): the effective one.
+
+    No options (replay disabled) is the plan without stages; options without an
+    analysis deadline are too (concrete execution runs only inside the deadline).
+    The runner records the same effective plan, so the two can be compared.
+    """
+
+    deadline = (
+        isinstance(analysis_deadline_seconds, (int, float))
+        and not isinstance(analysis_deadline_seconds, bool)
+    )
+    if options is None:
+        return effective_stage_plan(
+            requested_stages=(), budget_seconds=0, deadline_active=deadline,
+        )
+    return effective_stage_plan(
+        requested_stages=(STAGE_WITNESS_REPLAY,),
+        budget_seconds=options.budget_seconds,
+        deadline_active=deadline,
+        mode=MODE_PRODUCTION,
+        run_time_limit_seconds=options.run_time_limit_seconds,
+        step_limit=options.step_limit,
+    )
 
 
 def concrete_execution_setting(
@@ -87,7 +123,7 @@ def concrete_execution_setting(
     pair, that the setting its run manifest declares is the one each pair
     actually had.  ``stages`` are the requested ones; ``effective_stages`` are
     those that can run, which needs an analysis deadline (the replay runs only
-    inside it: ``authority.decision.conditional_lane._concrete_lane_budget``).
+    inside it: ``authority.decision.concrete_producer.producer_budget``).
     Whether a stage then did run for this pair (only an unconditional UNKNOWN
     pair with witnesses reaches it) is recorded by the stage itself.
     """

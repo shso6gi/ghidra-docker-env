@@ -200,8 +200,13 @@ def _execution_target(sample: str, function: str, left: str, right: str):
 
 def _classified_pair_status(
     tmp_path: Path, monkeypatch, *, case: str, conditional_outcome=None,
+    binding_record=None, load_target=None, classify=True,
 ):
-    """Drive the whole production path and return ``classify_pair_status``."""
+    """Drive the whole production path and return ``classify_pair_status``.
+
+    Issue #348: ``binding_record`` is the result's execution binding column and
+    ``load_target`` the classifier's target reader; ``classify=False`` stops before
+    the classifier (a caller drives ``canonical_result.main`` with the same store)."""
     workspace = tmp_path / case
     workspace.mkdir(parents=True, exist_ok=True)
     supervisor_key_file = workspace / "supervisor.key"
@@ -225,6 +230,8 @@ def _classified_pair_status(
         solver_results=ParallelResult(results=[]),
     )
     attach_canonical_decision(result, decision)
+    if binding_record is not None:
+        result.concrete_execution_binding = binding_record
     conditional = None
     if conditional_outcome is not None:
         conditional = _conditional_receipt(decision, conditional_outcome)
@@ -328,10 +335,14 @@ def _classified_pair_status(
         supervisor_signing_key_file=supervisor_key_file,
         worker_signing_key_id="worker-key-v1",
         worker_signing_key_file=worker_key_file,
-    )
+        load_pair_execution_target=load_target,
+    ) if classify else None
     return SimpleNamespace(
         status=status, decision=decision, conditional=conditional,
         result_payload=full_payload, log_path=log_path,
+        projection_path=projection_path, checkpoint_root=checkpoint_root, nonce=nonce,
+        supervisor_key_file=supervisor_key_file, worker_key_file=worker_key_file,
+        workspace=workspace,
     )
 
 

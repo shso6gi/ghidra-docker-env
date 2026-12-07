@@ -202,6 +202,13 @@ class EquivalenceResult:
     canonical_result_finalization_bundle: Optional[Mapping[str, Any]] = field(
         default=None, repr=False, compare=False
     )
+    # Issue #348 (E6): what this pair actually ran under (stage plan, promotion setting,
+    # decision contract) and whether it is the binding the runner launched it with.
+    # A fixed-bound column, never truncated; the classifier signs a resolved result only
+    # when it names its pair target's binding.  Not a decision input.
+    concrete_execution_binding: Optional[Mapping[str, Any]] = field(
+        default=None, repr=False, compare=False
+    )
     # 非署名の診断（Issue #17）: 解析時間・式サイズ。to_dict で結果統計と合成する。
     diagnostics: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
     # Issue #106 PR-106-0: pair 1 件を打ち切った理由（`PairStopState` の値）。

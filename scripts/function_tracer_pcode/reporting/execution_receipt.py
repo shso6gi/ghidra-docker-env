@@ -135,12 +135,47 @@ ANALYSIS_CONFIG_V6_FIELDS = ANALYSIS_CONFIG_V5_FIELDS | {
 ANALYSIS_CONFIG_V6_SCHEMA = "eqbench-analysis-config-v6"
 #: The fields only v6 carries (the concrete-execution setting).
 ANALYSIS_CONFIG_CONCRETE_FIELDS = ANALYSIS_CONFIG_V6_FIELDS - ANALYSIS_CONFIG_V5_FIELDS
+# Issue #348 (E6).  What a pair's concrete evidence, NOT_EQ contract record and
+# promotion judgment mean depends on the whole concrete stage plan (stages, mode,
+# early exit, budget, reserve rule, run limits, input rules), the promotion setting
+# and the decision contract (research premises, guard registry, requirement and
+# hazard tables, record versions).  v7 names every one of them; the plan's digest
+# is recomputed from the plan fields when the config is read, and the execution
+# binding a pair target carries is derived from the config
+# (``concrete_execution_binding_digest``).  v7 is never projected onto v6, and a
+# v7 run reuses a pair only under the exact identity it was produced with:
+# no cross-source compatibility, no summary-based reuse
+# (``cross_identity_resume_is_permitted``, ``summary_reuse_permitted``).
+ANALYSIS_CONFIG_V7_FIELDS = ANALYSIS_CONFIG_V6_FIELDS | {
+    "concrete_execution_mode", "concrete_main_promotion",
+    "concrete_run_time_limit_seconds", "concrete_step_limit",
+    "concrete_reserve_rule", "concrete_early_exit_rule",
+    "concrete_input_generation_rules", "concrete_stage_plan_digest",
+    "concrete_decision_contract_digest", "research_premise_manifest_digest",
+}
+ANALYSIS_CONFIG_V7_SCHEMA = "eqbench-analysis-config-v7"
+#: The fields only v7 adds (read from the run manifest keys of the same names).
+ANALYSIS_CONFIG_V7_ONLY_FIELDS = ANALYSIS_CONFIG_V7_FIELDS - ANALYSIS_CONFIG_V6_FIELDS
+#: The fields that differ between two runs that differ only in their concrete
+#: stages and budget (a concrete OFF / ON comparison): the v6 setting and the
+#: v7 stage plan digest built from it.  Everything else -- the mode, the
+#: promotion setting, the limits, the reserve rule and the decision contract --
+#: must be the same for such a comparison.
+ANALYSIS_CONFIG_CONCRETE_SETTING_FIELDS = ANALYSIS_CONFIG_CONCRETE_FIELDS | {
+    "concrete_stage_plan_digest",
+}
+ANALYSIS_CONFIG_SCHEMAS_WITH_CONCRETE = frozenset({
+    ANALYSIS_CONFIG_V6_SCHEMA, ANALYSIS_CONFIG_V7_SCHEMA,
+})
 ANALYSIS_CONFIG_SCHEMAS_WITH_DEADLINE = frozenset({
     ANALYSIS_CONFIG_V4_SCHEMA, ANALYSIS_CONFIG_V5_SCHEMA, ANALYSIS_CONFIG_V6_SCHEMA,
+    ANALYSIS_CONFIG_V7_SCHEMA,
 })
 ANALYSIS_CONFIG_SCHEMAS_WITH_FT_KNOBS = frozenset({
-    ANALYSIS_CONFIG_V5_SCHEMA, ANALYSIS_CONFIG_V6_SCHEMA,
+    ANALYSIS_CONFIG_V5_SCHEMA, ANALYSIS_CONFIG_V6_SCHEMA, ANALYSIS_CONFIG_V7_SCHEMA,
 })
+#: The run manifest key of the execution environment digest (Issue #348).
+KEY_EXECUTION_ENVIRONMENT_DIGEST = "execution_environment_digest"
 ANALYSIS_CONFIG_SCHEMAS_WITH_FAST_PATH = frozenset({
     ANALYSIS_CONFIG_V3_SCHEMA, *ANALYSIS_CONFIG_SCHEMAS_WITH_DEADLINE,
 })
@@ -199,9 +234,12 @@ def analysis_config_from_run(run: Mapping[str, str]) -> Mapping[str, Any]:
             config["expander_dedup_case_limit"] = run["expander_dedup_case_limit_effective"]
             config["callee_unbound_reuse"] = run["callee_unbound_reuse"]
             config["callee_unbound_reuse_shadow"] = run["callee_unbound_reuse_shadow"]
-        if schema == ANALYSIS_CONFIG_V6_SCHEMA:
+        if schema in ANALYSIS_CONFIG_SCHEMAS_WITH_CONCRETE:
             config["concrete_stages"] = run[KEY_CONCRETE_STAGES]
             config["concrete_budget_seconds"] = run[KEY_CONCRETE_BUDGET]
+        if schema == ANALYSIS_CONFIG_V7_SCHEMA:
+            for field in sorted(ANALYSIS_CONFIG_V7_ONLY_FIELDS):
+                config[field] = run[field]
     except (KeyError, ValueError) as exc:
         raise ValueError("matrix run manifest lacks typed analysis config") from exc
     validate_analysis_config(config)
@@ -230,6 +268,7 @@ def validate_analysis_config(config: Mapping[str, Any]) -> None:
         ANALYSIS_CONFIG_V4_SCHEMA: ANALYSIS_CONFIG_V4_FIELDS,
         ANALYSIS_CONFIG_V5_SCHEMA: ANALYSIS_CONFIG_V5_FIELDS,
         ANALYSIS_CONFIG_V6_SCHEMA: ANALYSIS_CONFIG_V6_FIELDS,
+        ANALYSIS_CONFIG_V7_SCHEMA: ANALYSIS_CONFIG_V7_FIELDS,
     }.get(config.get("schema"))
     bool_fields = {"debug", "dry_run"}
     if config.get("schema") == "eqbench-analysis-config-v1":
@@ -243,8 +282,10 @@ def validate_analysis_config(config: Mapping[str, Any]) -> None:
         for field in ANALYSIS_CONFIG_V5_FIELDS - ANALYSIS_CONFIG_V4_FIELDS
     ):
         raise ValueError("EqBench typed analysis config is invalid")
-    if config.get("schema") == ANALYSIS_CONFIG_V6_SCHEMA:
+    if config.get("schema") in ANALYSIS_CONFIG_SCHEMAS_WITH_CONCRETE:
         _validate_concrete_setting(config)
+    if config.get("schema") == ANALYSIS_CONFIG_V7_SCHEMA:
+        _validate_v7_concrete_identity(config)
     if (
         expected_fields is None or set(config) != expected_fields
         or config["authority_kind"] != "EqBenchAnalysisConfig"
@@ -284,6 +325,118 @@ def _validate_concrete_setting(config: Mapping[str, Any]) -> None:
         raise ValueError("EqBench typed analysis config is invalid")
 
 
+def _v7_stage_plan(config: Mapping[str, Any]):
+    """The stage plan a v7 config describes (``ValueError`` when it is not one)."""
+    from scripts.function_tracer_pcode.concrete.stage_plan import (
+        ConcreteStagePlan,
+        StagePlanError,
+        seconds_text as plan_seconds_text,
+    )
+
+    try:
+        stages = parse_concrete_stages(config["concrete_stages"])
+        if not re.fullmatch(r"[1-9][0-9]*", config["concrete_step_limit"]):
+            raise ValueError("step limit")
+        plan = ConcreteStagePlan(
+            stages=stages,
+            mode=config["concrete_execution_mode"],
+            budget_seconds=plan_seconds_text(config["concrete_budget_seconds"]) if stages else "0",
+            run_time_limit_seconds=config["concrete_run_time_limit_seconds"],
+            step_limit=int(config["concrete_step_limit"]),
+            reserve_rule=config["concrete_reserve_rule"],
+            input_generation_rules=config["concrete_input_generation_rules"],
+        )
+    except (ConcretePolicyError, StagePlanError, KeyError, ValueError) as exc:
+        raise ValueError("EqBench typed analysis config is invalid") from exc
+    return plan
+
+
+def _validate_v7_concrete_identity(config: Mapping[str, Any]) -> None:
+    """v7: the plan fields form a plan whose early-exit rule and digest are the
+    recorded ones; the promotion setting is off / on; the contract digests are sha256."""
+    plan = _v7_stage_plan(config)
+    if (
+        plan.early_exit_rule != config["concrete_early_exit_rule"]
+        or plan.digest != config["concrete_stage_plan_digest"]
+        or config["concrete_main_promotion"] not in ("off", "on")
+        or not re.fullmatch(r"[0-9a-f]{64}", config["concrete_decision_contract_digest"])
+        or not re.fullmatch(r"[0-9a-f]{64}", config["research_premise_manifest_digest"])
+    ):
+        raise ValueError("EqBench typed analysis config is invalid")
+
+
+class _ConfigContract:
+    """The two contract digests a binding names, as a v7 config records them."""
+
+    def __init__(self, config: Mapping[str, Any]) -> None:
+        self.digest = config["concrete_decision_contract_digest"]
+        self.premise_manifest_digest = config["research_premise_manifest_digest"]
+
+
+def concrete_execution_binding_digest(config: Mapping[str, Any]) -> str:
+    """The execution binding a v7 config launches its pairs with (Issue #348).
+
+    Derived, never recorded on its own: the plan, the promotion setting and the
+    contract digests are config fields, so the binding a pair target names can
+    always be recomputed from the config that the target's digest names.
+    """
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        build_execution_binding,
+    )
+
+    validate_analysis_config(config)
+    if config["schema"] != ANALYSIS_CONFIG_V7_SCHEMA:
+        raise ValueError("only a v7 analysis config names an execution binding")
+    return build_execution_binding(
+        plan=_v7_stage_plan(config),
+        main_promotion=config["concrete_main_promotion"],
+        contract=_ConfigContract(config),
+    ).digest
+
+
+def run_execution_environment_digest(run: Mapping[str, str]) -> str:
+    """The execution environment digest of a run manifest's environment rows."""
+    from scripts.function_tracer_pcode.reporting.execution_identity import (
+        execution_environment_digest,
+    )
+
+    return execution_environment_digest(run)
+
+
+def summary_reuse_permitted(config: Mapping[str, Any]) -> bool:
+    """Whether a run may reuse pairs from a function summary or the ERROR-only
+    summary without validating each signed status against its exact target.
+
+    v7 (Issue #348): never.  Every reused pair is a signed status whose target is
+    the current one (source, config, execution binding, environment, inputs).
+    Older configs keep the paths unchanged.
+    """
+    validate_analysis_config(config)
+    return config["schema"] != ANALYSIS_CONFIG_V7_SCHEMA
+
+
+def strict_output_admission_required(
+    config: Mapping[str, Any], *, rerun_manifest_given: bool,
+) -> bool:
+    """Whether ``output_dir`` must be FRESH or a SAME_IDENTITY_RESUME before writing.
+
+    FULL scopes always (Issue #160).  For v7 (Issue #348) also: a promotion-on run,
+    a run in any mode other than production, and a run narrowed by a rerun
+    manifest (it schedules only the listed pairs, so every other pair of the tree
+    must already be of this exact identity).
+    """
+    validate_analysis_config(config)
+    if config["run_scope"] in FULL_RUN_SCOPES:
+        return True
+    if config["schema"] != ANALYSIS_CONFIG_V7_SCHEMA:
+        return False
+    return (
+        config["concrete_main_promotion"] != "off"
+        or config["concrete_execution_mode"] != "production"
+        or rerun_manifest_given
+    )
+
+
 def normalize_semantic_analysis_config(config: Mapping[str, Any]) -> Mapping[str, Any]:
     """Project historical v1 config onto the scheduling-free v2 authority.
 
@@ -306,7 +459,7 @@ def normalize_semantic_analysis_config(config: Mapping[str, Any]) -> Mapping[str
         return projected
     if config["schema"] in (
         "eqbench-analysis-config-v2", ANALYSIS_CONFIG_V3_SCHEMA, ANALYSIS_CONFIG_V4_SCHEMA,
-        ANALYSIS_CONFIG_V5_SCHEMA, ANALYSIS_CONFIG_V6_SCHEMA,
+        ANALYSIS_CONFIG_V5_SCHEMA, ANALYSIS_CONFIG_V6_SCHEMA, ANALYSIS_CONFIG_V7_SCHEMA,
     ):
         # A v3 config is *not* projected onto v2: dropping the fast-path field
         # would make an ON run and an OFF run compare equal, which is exactly
@@ -371,13 +524,29 @@ def cross_identity_resume_is_permitted(current_config: Mapping[str, Any]) -> boo
     compatibility paths unchanged.
     """
 
+    if current_config.get("schema") == ANALYSIS_CONFIG_V7_SCHEMA:
+        # Issue #348: a v7 run reuses a pair only under the exact identity it was
+        # produced with -- the source digest included.  No semantic equivalence of
+        # two source trees can be shown, so no checkout migration is accepted.
+        return False
     return current_config.get("run_scope") not in FULL_RUN_SCOPES
+
+
+OUTPUT_ADMISSION_NOT_REQUIRED = "NOT_REQUIRED"
 
 
 def full_scope_output_admission(
     output_dir: Path, *, candidate_manifest: Path, repo_root: Path,
+    rerun_manifest_given: bool = False,
 ) -> tuple[str, str]:
-    """Decide, before anything is written, whether a FULL run may use ``output_dir``.
+    """Decide, before anything is written, whether a run may use ``output_dir``.
+
+    Applies to every run for which ``strict_output_admission_required`` holds
+    (FULL scopes; for v7 also promotion-on, non-production and rerun-manifest
+    runs, Issue #348); any other run gets ``NOT_REQUIRED``.  A v7 run is admitted
+    to resume only a tree whose manifest also names the same execution
+    environment digest, and only when its own manifest's environment digest is
+    the digest of its environment rows.
 
     ``candidate_manifest`` is the run manifest the runner is about to install
     (written outside ``output_dir``).  Returns ``(kind, reason)``:
@@ -399,8 +568,24 @@ def full_scope_output_admission(
 
     candidate = _read_key_values(candidate_manifest)
     current_config = analysis_config_from_run(candidate)
-    if current_config["run_scope"] not in FULL_RUN_SCOPES:
-        raise ValueError("output admission applies to FULL-scope runs only")
+    if not strict_output_admission_required(
+        current_config, rerun_manifest_given=rerun_manifest_given,
+    ):
+        return OUTPUT_ADMISSION_NOT_REQUIRED, (
+            "this run scope and setting may write into a tree of another identity "
+            "(each pair is still reused only under its exact target)"
+        )
+    v7 = current_config["schema"] == ANALYSIS_CONFIG_V7_SCHEMA
+    if v7:
+        try:
+            current_environment = run_execution_environment_digest(candidate)
+        except ValueError as exc:
+            return OUTPUT_ADMISSION_REFUSE, f"the candidate run manifest's environment: {exc}"
+        if candidate.get(KEY_EXECUTION_ENVIRONMENT_DIGEST) != current_environment:
+            return OUTPUT_ADMISSION_REFUSE, (
+                "the candidate run manifest records an execution environment digest "
+                "that is not the digest of its own environment rows"
+            )
     current_source = source_tree_digest(repo_root)
     current_digest = authority_digest(current_config)
     if candidate.get("analysis_source_digest_start") != current_source:
@@ -462,6 +647,22 @@ def full_scope_output_admission(
             f"{RUN_MANIFEST_FILE} was written by another source tree "
             f"(start {source_start}, end {source_end}, current {current_source})"
         )
+    if v7:
+        previous_environment = previous.get(KEY_EXECUTION_ENVIRONMENT_DIGEST)
+        try:
+            recomputed = run_execution_environment_digest(previous)
+        except ValueError:
+            recomputed = None
+        if previous_environment != recomputed:
+            return OUTPUT_ADMISSION_REFUSE, (
+                f"{RUN_MANIFEST_FILE} records an execution environment digest that is "
+                "not the digest of its environment rows"
+            )
+        if previous_environment != current_environment:
+            return OUTPUT_ADMISSION_REFUSE, (
+                f"{RUN_MANIFEST_FILE} was written in another execution environment "
+                f"({previous_environment}, current {current_environment})"
+            )
     return OUTPUT_ADMISSION_SAME_IDENTITY_RESUME, (
         "the output directory holds a run of the same identity"
     )
@@ -953,6 +1154,12 @@ def audit_matrix_pair_identity(matrix_root: Path) -> Mapping[str, Any]:
         raise ValueError("the publication's source digest changed during the run")
     config = publication["analysis_config_digest"]
     binary_shas = execution_chain.build_receipt_binary_shas(publication["build_receipts"])
+    # Issue #348: a v7 run's pairs name its execution binding and environment
+    target_extension = execution_chain.expected_target_extension(
+        publication["analysis_config"],
+        _read_key_values(matrix_root / RUN_MANIFEST_FILE)
+        if publication["analysis_config"].get("schema") == ANALYSIS_CONFIG_V7_SCHEMA else {},
+    )
     missing: list[str] = []
     invalid: list[str] = []
     foreign: list[str] = []
@@ -974,6 +1181,7 @@ def audit_matrix_pair_identity(matrix_root: Path) -> Mapping[str, Any]:
         _payload, _body, reason = execution_chain.check_pair_status(
             matrix_root, relative, public_key_path=public_key_path,
             source_digest=source, config_digest=config, binary_shas=binary_shas,
+            target_extension=target_extension,
         )
         if reason == execution_chain.R_NOT_DECIDED:
             invalid.append(relative)
@@ -1069,6 +1277,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--output-dir")
     parser.add_argument(
+        "--rerun-manifest-given", choices=("0", "1"), default="0",
+        help="whether the run is narrowed by a rerun manifest (Issue #348: a v7 run "
+             "narrowed so must resume only a tree of its exact identity)",
+    )
+    parser.add_argument(
+        "--print-concrete-execution-binding-digest", action="store_true",
+        help="the execution binding a v7 run manifest launches its pairs with",
+    )
+    parser.add_argument(
+        "--print-execution-environment-digest", action="store_true",
+        help="the digest of a run manifest's execution environment rows",
+    )
+    parser.add_argument(
+        "--print-summary-reuse-permitted", action="store_true",
+        help="1 when the run may reuse pairs through a function summary, else 0",
+    )
+    parser.add_argument(
         "--audit-matrix-identity",
         help="after a run: check every expected pair status of this matrix "
              "tree against its publication's source and config digests",
@@ -1082,12 +1307,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     repo_root = Path(args.repo_root).resolve()
+    if (
+        args.print_concrete_execution_binding_digest
+        or args.print_execution_environment_digest
+        or args.print_summary_reuse_permitted
+    ):
+        if not args.run_manifest:
+            parser.error("this operation requires --run-manifest")
+        run = _read_key_values(Path(args.run_manifest))
+        if args.print_concrete_execution_binding_digest:
+            print(concrete_execution_binding_digest(analysis_config_from_run(run)))
+        elif args.print_execution_environment_digest:
+            print(run_execution_environment_digest(run))
+        else:
+            print("1" if summary_reuse_permitted(analysis_config_from_run(run)) else "0")
+        return 0
     if args.full_scope_output_admission:
         if not args.output_dir or not args.run_manifest:
             parser.error("output admission requires --output-dir and --run-manifest")
         kind, reason = full_scope_output_admission(
             Path(args.output_dir), candidate_manifest=Path(args.run_manifest),
-            repo_root=repo_root,
+            repo_root=repo_root, rerun_manifest_given=args.rerun_manifest_given == "1",
         )
         print(f"{kind}\t{reason}")
         return 1 if kind == OUTPUT_ADMISSION_REFUSE else 0

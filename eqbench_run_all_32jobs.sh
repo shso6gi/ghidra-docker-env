@@ -290,7 +290,8 @@ pair_status_is_skippable_for_run_mode() {
         --resume-skip-mode "$mode" 2>/dev/null)"; then
         [[ "$decision" == SKIP ]] && return 0
     fi
-    if [[ "$ERROR_ONLY_RERUN" == 1 ]] \
+    # Issue #348: a v7 run reuses only a signed status of the exact target (above)
+    if [[ "$ERROR_ONLY_RERUN" == 1 && "$SUMMARY_REUSE_PERMITTED" == 1 ]] \
         && [[ "$("$PYTHON_BIN" -m \
             scripts.function_tracer_pcode.authority.decision.pair_status_authority \
             --legacy-pair-target-match "$pair_status_file" \
@@ -899,7 +900,7 @@ callee_unbound_reuse_shadow=$FT_CALLEE_UNBOUND_REUSE_SHADOW
 skip_completed_results=$SKIP_COMPLETED_RESULTS
 error_only_rerun=$ERROR_ONLY_RERUN
 debug=$EQBENCH_DEBUG
-analysis_config_schema=eqbench-analysis-config-v6
+analysis_config_schema=eqbench-analysis-config-v7
 matrix_publication_schema=eqbench-matrix-publication-manifest-v4
 identical_fast_path=$EQBENCH_IDENTICAL_FAST_PATH
 eqbench_tmpdir=$EQBENCH_TMPDIR
@@ -926,10 +927,14 @@ ANALYSIS_CONFIG_DIGEST="$("$PYTHON_BIN" -m \
     scripts.function_tracer_pcode.reporting.execution_receipt \
     --run-manifest "$CANDIDATE_RUN_MANIFEST_FILE" --print-analysis-config-digest)"
 printf 'analysis_config_digest=%s\n' "$ANALYSIS_CONFIG_DIGEST" >> "$CANDIDATE_RUN_MANIFEST_FILE"
-if [[ "$EQBENCH_RUN_SCOPE" == "FULL_EQBENCH" ]]; then
-    validation_admit_full_scope_output "$PYTHON_BIN" "$OUTPUT_BASE_DIR" \
-        "$CANDIDATE_RUN_MANIFEST_FILE" || exit 1
-fi
+# Issue #348: the execution environment digest and the binding the children get
+validation_bind_concrete_identity "$PYTHON_BIN" "$CANDIDATE_RUN_MANIFEST_FILE" || exit 1
+# Issue #160 / #348: FULL scope, and a v7 run that must resume only its own identity
+# (promotion on, a non-production mode, a rerun manifest), are admitted before writing
+rerun_manifest_given=0
+[[ -n "$EQBENCH_RERUN_MANIFEST" ]] && rerun_manifest_given=1
+validation_admit_full_scope_output "$PYTHON_BIN" "$OUTPUT_BASE_DIR" \
+    "$CANDIDATE_RUN_MANIFEST_FILE" "$rerun_manifest_given" || exit 1
 mkdir -p "$OUTPUT_BASE_DIR"
 # Issue #170: keyset（秘密鍵の置き場所）は共通の owner が組み立てて判定する（正規化した private
 # root の直下の 1 component で、OUTPUT と分離している）。runner は root/id を自分で組み立てない。
@@ -1306,7 +1311,9 @@ for source_path in "${SAMPLE_SOURCES[@]}"; do
             continue
         fi
 
-        if [[ ("$SUMMARY_SHORTCUT_AUTHORIZED" == 1 || "$ERROR_ONLY_RERUN" == 1) ]] \
+        # Issue #348: no summary-based reuse in a v7 run (SUMMARY_REUSE_PERMITTED=0)
+        if [[ "$SUMMARY_REUSE_PERMITTED" == 1 ]] \
+            && [[ ("$SUMMARY_SHORTCUT_AUTHORIZED" == 1 || "$ERROR_ONLY_RERUN" == 1) ]] \
             && [[ "$SKIP_COMPLETED_RESULTS" != "0" || "$ERROR_ONLY_RERUN" != "0" ]] \
             && function_summary_all_pairs_reusable "$output_function_dir" "$total_pairs"; then
             while IFS= read -r pair_status_file; do
@@ -1320,7 +1327,8 @@ for source_path in "${SAMPLE_SOURCES[@]}"; do
         skipped_completed_pairs=0
         SUMMARY_ERROR_PAIRS_READY=0
         SUMMARY_ERROR_PAIRS=()
-        if [[ "$ERROR_ONLY_RERUN" == 1 ]] && ! load_error_only_summary_pairs "$output_function_dir"; then
+        if [[ "$ERROR_ONLY_RERUN" == 1 && "$SUMMARY_REUSE_PERMITTED" == 1 ]] \
+            && ! load_error_only_summary_pairs "$output_function_dir"; then
             RUN_PAIR_FAILURES=$((RUN_PAIR_FAILURES + 1))
             continue
         fi
@@ -1374,6 +1382,8 @@ for source_path in "${SAMPLE_SOURCES[@]}"; do
                     --left-binary-path "$left_bin" --right-binary-path "$right_bin" \
                     --analysis-source-digest "$ANALYSIS_SOURCE_DIGEST_START" \
                     --analysis-config-digest "$ANALYSIS_CONFIG_DIGEST" \
+                    --concrete-execution-binding-digest "$CONCRETE_EXECUTION_BINDING_DIGEST" \
+                    --execution-environment-digest "$EXECUTION_ENVIRONMENT_DIGEST" \
                     > "$pair_target_file"
                 if (( ! summary_force_schedule )) \
                     && [[ "$SKIP_COMPLETED_RESULTS" != "0" || "$ERROR_ONLY_RERUN" != "0" ]] \
@@ -1517,6 +1527,7 @@ fi
     "ANALYSIS_TIMEOUT_MARGIN=${ANALYSIS_TIMEOUT_MARGIN-}" \
     "EQBENCH_CONCRETE_STAGES=${EQBENCH_CONCRETE_STAGES-}" \
     "EQBENCH_CONCRETE_BUDGET=${EQBENCH_CONCRETE_BUDGET-}" \
+    "EQBENCH_CONCRETE_MAIN_PROMOTION=${EQBENCH_CONCRETE_MAIN_PROMOTION-}" \
     "./eqbench_run_all_32jobs.sh"
 # 評価計画 v2 PR-B: 正常に終えた execution の最終の記録を、その execution の記録に複製する。
 validation_execution_chain "$PYTHON_BIN" seal --root "$OUTPUT_BASE_DIR" \
