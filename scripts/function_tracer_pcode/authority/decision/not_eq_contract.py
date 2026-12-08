@@ -145,7 +145,6 @@ class ConditionBasis(str, Enum):
     #: Issue #348 PR-B: PREMISE_MANIFEST_IN_IDENTITY from the record's binding fact
     NO_EXECUTION_BINDING = "NO_EXECUTION_BINDING"
     EXECUTION_BINDING_NOT_BOUND = "EXECUTION_BINDING_NOT_BOUND"
-    EXECUTION_BINDING_PROTOCOL_DIFFERS = "EXECUTION_BINDING_PROTOCOL_DIFFERS"
     GHIDRA_RUNTIME_NOT_MATCHED = "GHIDRA_RUNTIME_NOT_MATCHED"
     MANIFEST_NOT_THE_BOUND_ONE = "MANIFEST_NOT_THE_BOUND_ONE"
     MANIFEST_BOUND_IN_IDENTITY = "MANIFEST_BOUND_IN_IDENTITY"
@@ -515,18 +514,49 @@ def assess_conditions(inputs: Mapping[str, Any], *, manifest: Mapping[str, Any])
     return out
 
 
+def _assess_contract_binding_v2(fact: Mapping[str, Any], manifest_digest: str) -> Tuple[str, str]:
+    """The ``contract-binding-v2`` rule (Issue #348 PR-B), frozen with its literal values.
+
+    ESTABLISHED only when the fact is ``BOUND``, its running Ghidra matched the
+    installed one (``MATCH``) and the premise manifest its binding names is the one
+    the column carries; otherwise UNESTABLISHED with the first unmet one.
+    """
+
+    if fact["state"] != "BOUND":
+        return "UNESTABLISHED", "EXECUTION_BINDING_NOT_BOUND"
+    if fact["ghidra_runtime_check"] != "MATCH":
+        return "UNESTABLISHED", "GHIDRA_RUNTIME_NOT_MATCHED"
+    if fact["premise_manifest_digest"] != manifest_digest:
+        return "UNESTABLISHED", "MANIFEST_NOT_THE_BOUND_ONE"
+    return "ESTABLISHED", "MANIFEST_BOUND_IN_IDENTITY"
+
+
+#: How a record's binding fact is assessed, per identity binding protocol (the
+#: protocol the fact names, never the protocol of the code reading it).
+#:
+#: Compatibility policy (Issue #348 PR-B): this table is **append-only**.  A rule is
+#: never edited once records were written under it: a change of what establishes
+#: ``PREMISE_MANIFEST_IN_IDENTITY`` is a new protocol with a new rule (and a new
+#: ``decision_contract.IDENTITY_BINDING_PROTOCOL``).  So an old record re-assesses
+#: to what it was written with under any later code, and is never re-interpreted by
+#: a later rule.  Whether such a result may be **reused** is a separate question,
+#: answered by the descriptor and the pair target (a new protocol changes both, so
+#: it is never reused); a fact of a protocol this code does not know is refused by
+#: the strict reader, not assessed.
+IDENTITY_ASSESSMENT_RULES = {
+    "contract-binding-v2": _assess_contract_binding_v2,
+}
+
+
 def _identity_condition(inputs: Mapping[str, Any], manifest_digest: str) -> Dict[str, Any]:
     """``PREMISE_MANIFEST_IN_IDENTITY`` from the record's binding fact (Issue #348 PR-B).
 
-    A record written before PR-B has no ``identity_binding`` input: its condition
-    stays ``UNCHECKED`` (``E6_IDENTITY_NOT_IMPLEMENTED``), exactly as it was written,
-    so old records re-assess to themselves.  A PR-B record always has the input:
-
-    * ``None`` -- the result ran with no execution binding (``UNCHECKED``);
-    * ``ESTABLISHED`` only when the fact is of this protocol, ``BOUND``, its running
-      Ghidra matched the installed one, and the premise manifest the binding names
-      is the manifest this column carries;
-    * otherwise ``UNESTABLISHED`` with the first unmet one as the basis.
+    * no ``identity_binding`` input -- a record written before PR-B: ``UNCHECKED``
+      (``E6_IDENTITY_NOT_IMPLEMENTED``), exactly as it was written;
+    * ``None`` -- the result ran with no execution binding, so no check could run:
+      ``UNCHECKED`` (``NO_EXECUTION_BINDING``);
+    * a fact -- the rule of the fact's own protocol (``IDENTITY_ASSESSMENT_RULES``):
+      ``ESTABLISHED`` or ``UNESTABLISHED`` with a named basis.
 
     The fact comes from the result's binding column, and the classifier signs the
     result only when every record's fact is that column's, which it has joined to
@@ -534,12 +564,7 @@ def _identity_condition(inputs: Mapping[str, Any], manifest_digest: str) -> Dict
     CLI value or the record alone never establishes the condition.
     """
 
-    from scripts.function_tracer_pcode.authority.decision.decision_contract import (
-        GHIDRA_RUNTIME_MATCH,
-        IDENTITY_BINDING_PROTOCOL,
-    )
     from scripts.function_tracer_pcode.authority.decision.execution_binding import (
-        STATE_BOUND,
         BindingRefused,
         validate_identity_binding_fact,
     )
@@ -553,18 +578,14 @@ def _identity_condition(inputs: Mapping[str, Any], manifest_digest: str) -> Dict
         raise ValueError(f"NOT_EQ contract identity binding: {exc}") from exc
     if fact is None:
         return _condition(C.PREMISE_MANIFEST_IN_IDENTITY, S.UNCHECKED, B.NO_EXECUTION_BINDING)
-    refs = (fact["binding_digest"], fact["premise_manifest_digest"])
-    if fact["protocol"] != IDENTITY_BINDING_PROTOCOL:
-        basis = B.EXECUTION_BINDING_PROTOCOL_DIFFERS
-    elif fact["state"] != STATE_BOUND:
-        basis = B.EXECUTION_BINDING_NOT_BOUND
-    elif fact["ghidra_runtime_check"] != GHIDRA_RUNTIME_MATCH:
-        basis = B.GHIDRA_RUNTIME_NOT_MATCHED
-    elif fact["premise_manifest_digest"] != manifest_digest:
-        basis = B.MANIFEST_NOT_THE_BOUND_ONE
-    else:
-        return _condition(C.PREMISE_MANIFEST_IN_IDENTITY, S.ESTABLISHED, B.MANIFEST_BOUND_IN_IDENTITY, refs)
-    return _condition(C.PREMISE_MANIFEST_IN_IDENTITY, S.UNESTABLISHED, basis, refs)
+    rule = IDENTITY_ASSESSMENT_RULES.get(fact["protocol"])
+    if rule is None:
+        raise ValueError(f"NOT_EQ contract identity binding of an unknown protocol: {fact['protocol']!r}")
+    state, basis = rule(fact, manifest_digest)
+    return _condition(
+        C.PREMISE_MANIFEST_IN_IDENTITY, S(state), B(basis),
+        (fact["binding_digest"], fact["premise_manifest_digest"]),
+    )
 
 
 # ---------------------------------------------------------------- inputs
@@ -941,6 +962,7 @@ def validate_column(payload: Any) -> None:
 
 __all__ = [
     "ADMITTED_VALUE_CLASSES",
+    "IDENTITY_ASSESSMENT_RULES",
     "RESIDUAL_ASSUMPTION_COVERAGE",
     "RESIDUAL_ASSUMPTION_COVERAGE_BY_VERSION",
     "residual_coverage",

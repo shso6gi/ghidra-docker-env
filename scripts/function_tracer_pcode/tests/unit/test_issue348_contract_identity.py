@@ -71,16 +71,17 @@ def test_the_identity_condition_is_established_only_by_a_consistent_bound_fact()
     assert _p13(_fact()) == ("ESTABLISHED", "MANIFEST_BOUND_IN_IDENTITY")
     assert _p13(None) == ("UNCHECKED", "NO_EXECUTION_BINDING")
     unestablished = {
-        "EXECUTION_BINDING_PROTOCOL_DIFFERS": _fact(protocol="pair-binding-v1"),
         "EXECUTION_BINDING_NOT_BOUND": eb.identity_binding_fact(_record(state=eb.STATE_NOT_SUPPLIED)),
         "GHIDRA_RUNTIME_NOT_MATCHED": eb.identity_binding_fact(_record(runtime="NOT_CHECKED")),
         "MANIFEST_NOT_THE_BOUND_ONE": eb.identity_binding_fact(_record(_binding(version="12.0.2"))),
     }
     for basis, fact in unestablished.items():
         assert _p13(fact) == ("UNESTABLISHED", basis), basis
-    for broken in (_fact(state="MISMATCH"), _fact(binding_digest="x"), {"protocol": "contract-binding-v2"}):
-        with pytest.raises(ValueError):
-            _smt(identity_binding=broken)
+    # a fact of a protocol this code has no rule for is refused, never re-interpreted
+    for broken in (_fact(state="MISMATCH"), _fact(binding_digest="x"), {"protocol": "contract-binding-v2"},
+                   _fact(protocol="pair-binding-v1"), _fact(protocol="contract-binding-v9")):
+        with pytest.raises(ValueError):  # the shape at input, the protocol at assessment
+            assess_conditions(_smt(identity_binding=broken), manifest=MANIFEST)
     # a record written before PR-B re-assesses to what it was written with
     legacy = {key: value for key, value in _smt().items() if key != "identity_binding"}
     assert _states(assess_conditions(legacy, manifest=MANIFEST))[P13] == ("UNCHECKED", "E6_IDENTITY_NOT_IMPLEMENTED")
@@ -191,3 +192,63 @@ def test_the_declaration_decides_which_trees_carry_the_fact():
     assert _join(declared=None) == (ce.IDENTITY_MISMATCH, ["identity_binding_without_declaration"])
     assert _join(column=legacy) == (ce.IDENTITY_MISMATCH, ["record_without_identity_binding"])
     assert _join(declared="contract-binding-v9") == (ce.IDENTITY_MISMATCH, ["identity_binding_protocol_unknown"])
+
+
+# --------------------------------------------------------------------------
+# compatibility: re-assessment of old records vs reuse
+
+
+def test_a_later_protocol_never_reinterprets_a_record_of_an_earlier_one(monkeypatch):
+    """Simulate the next protocol: a new constant and a new rule (the table is append-only).
+    A v2 record still re-assesses to what it was written with and a v2 tree still joins;
+    reuse is kept apart by the descriptor (the protocol is one of its components)."""
+    from scripts.function_tracer_pcode.authority.decision import not_eq_contract as nec
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import validate_column
+
+    record_v2 = _record()
+    fact_v2 = eb.identity_binding_fact(record_v2)
+    column_v2 = _column(fact_v2)
+    tree_v2 = dict(
+        column=column_v2,
+        facts={"binding": record_v2, "target_binding": record_v2["binding_digest"]},
+        expected=ce.ExpectedBinding(True, record_v2["binding_digest"]),
+        run_manifest=_manifest_row(record_v2),
+    )
+    contract_v2 = dc.build_decision_contract(ghidra_version="12.0.1")
+    assert dc.IDENTITY_BINDING_PROTOCOL in nec.IDENTITY_ASSESSMENT_RULES
+    monkeypatch.setattr(dc, "IDENTITY_BINDING_PROTOCOL", "contract-binding-v3")
+    monkeypatch.setitem(
+        nec.IDENTITY_ASSESSMENT_RULES, "contract-binding-v3", lambda fact, digest: ("UNESTABLISHED", "EXECUTION_BINDING_NOT_BOUND"),
+    )
+    validate_column(column_v2)  # the conditions still follow the v2 record's inputs
+    assert _p13(fact_v2) == ("ESTABLISHED", "MANIFEST_BOUND_IN_IDENTITY")
+    assert _join(declared="contract-binding-v2", **tree_v2) == (ce.IDENTITY_VERIFIED, [])
+    # a fact naming another protocol than its tree declares is a mismatch
+    assert "identity_binding_protocol_not_the_declared" in _join(declared="contract-binding-v3", **tree_v2)[1]
+    # ... while the descriptor (hence the binding and the target) differs: never reused
+    assert dc.build_decision_contract(ghidra_version="12.0.1").digest != contract_v2.digest
+
+
+def test_the_v2_rule_is_frozen():
+    """The rule of ``contract-binding-v2`` is pinned here; changing it fails this test
+    (a change of rule is a new protocol, never an edit)."""
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import IDENTITY_ASSESSMENT_RULES
+
+    rule = IDENTITY_ASSESSMENT_RULES["contract-binding-v2"]
+    base = {"state": "BOUND", "ghidra_runtime_check": "MATCH", "premise_manifest_digest": "m" * 64}
+    assert rule(base, "m" * 64) == ("ESTABLISHED", "MANIFEST_BOUND_IN_IDENTITY")
+    assert rule({**base, "state": "NOT_SUPPLIED"}, "m" * 64) == ("UNESTABLISHED", "EXECUTION_BINDING_NOT_BOUND")
+    assert rule({**base, "ghidra_runtime_check": "NOT_CHECKED"}, "m" * 64) == ("UNESTABLISHED", "GHIDRA_RUNTIME_NOT_MATCHED")
+    assert rule(base, "n" * 64) == ("UNESTABLISHED", "MANIFEST_NOT_THE_BOUND_ONE")
+
+
+def test_a_result_without_a_contract_column_has_nothing_to_join_at_signing():
+    """The classifier checks the facts of the records a result carries.  A result without
+    the column is either no NOT_EQ, or a NOT_EQ whose record could not be built: E5 keeps
+    that NOT_EQ (a record is never a decision input) and the report counts it
+    (``not_eq_without_contract``), except a promoted concrete NOT_EQ, which E5 turns
+    into a durable ERROR (``PROMOTED_CONCRETE_CONTRACT_UNATTACHED``)."""
+    from scripts.function_tracer_pcode.authority.lifecycle.production_boundary import PROMOTED_CONTRACT_UNATTACHED
+
+    eb.verify_contract_identity_bindings({"concrete_execution_binding": _record(), "final_outcome": "NOT_EQ"})
+    assert PROMOTED_CONTRACT_UNATTACHED == "PROMOTED_CONCRETE_CONTRACT_UNATTACHED"

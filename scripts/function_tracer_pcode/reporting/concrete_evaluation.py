@@ -1809,7 +1809,7 @@ def identity_binding_join(
     carry the fact is the run manifest's declaration
     (``result_contract_identity_binding``), never the records' own shape.
     """
-    from scripts.function_tracer_pcode.authority.decision.decision_contract import IDENTITY_BINDING_PROTOCOL
+    from scripts.function_tracer_pcode.authority.decision.not_eq_contract import IDENTITY_ASSESSMENT_RULES
     from scripts.function_tracer_pcode.authority.decision.execution_binding import (
         BindingRefused,
         identity_binding_fact,
@@ -1824,15 +1824,20 @@ def identity_binding_join(
         if any(fact is not _ABSENT for fact in facts):
             return IDENTITY_MISMATCH, ["identity_binding_without_declaration"]
         return IDENTITY_PRE_BINDING, []
-    if declared != IDENTITY_BINDING_PROTOCOL:
+    # any protocol this code has a rule for is read (an old tree is never re-interpreted
+    # by a later protocol: ``not_eq_contract.IDENTITY_ASSESSMENT_RULES``); reuse is not
+    # decided here (the descriptor and the target keep protocols apart)
+    if declared not in IDENTITY_ASSESSMENT_RULES:
         return IDENTITY_MISMATCH, ["identity_binding_protocol_unknown"]
     if any(fact is _ABSENT for fact in facts):
         return IDENTITY_MISMATCH, ["record_without_identity_binding"]
     problems: List[str] = []
+    if any(isinstance(fact, Mapping) and fact.get("protocol") != declared for fact in facts):
+        problems.append("identity_binding_protocol_not_the_declared")
     if f.payload_signed is not True:
         problems.append("identity_binding_result_not_signed")
     try:
-        own = identity_binding_fact(f.binding)
+        own = identity_binding_fact(f.binding, protocol=declared)
     except BindingRefused:
         own = None
         problems.append("identity_binding_column_unreadable")

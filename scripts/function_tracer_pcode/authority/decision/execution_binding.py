@@ -228,7 +228,7 @@ IDENTITY_BINDING_FACT_KEYS = frozenset({
 })
 
 
-def identity_binding_fact(record: Any) -> Dict[str, Any]:
+def identity_binding_fact(record: Any, *, protocol: Optional[str] = None) -> Dict[str, Any]:
     """What a NOT_EQ contract record states about the binding its result ran under.
 
     Derived from the result's own binding column (``record``, read strictly here),
@@ -239,13 +239,16 @@ def identity_binding_fact(record: Any) -> Dict[str, Any]:
     (``not_eq_contract.assess_conditions``), the classifier signs the result only
     when every record's fact is its column's (``verify_contract_identity_bindings``),
     and a report joins it to the config and the signed target again.
+
+    ``protocol`` is this code's protocol unless given: a report rebuilds the fact of
+    an older tree under the protocol that tree declares, never under its own.
     """
 
     from scripts.function_tracer_pcode.authority.decision.decision_contract import IDENTITY_BINDING_PROTOCOL
 
     column = validate_binding_record(record)
     return {
-        "protocol": IDENTITY_BINDING_PROTOCOL,
+        "protocol": IDENTITY_BINDING_PROTOCOL if protocol is None else protocol,
         "state": column["state"],
         "binding_digest": column["binding_digest"],
         "decision_contract_digest": column["binding"]["decision_contract_digest"],
