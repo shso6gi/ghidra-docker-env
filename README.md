@@ -526,7 +526,17 @@ signed target, the config (binding, contract and manifest digests) and the signe
 and the run manifest declares which trees carry it (`result_contract_identity_binding`).
 Records of a tree written before PR-B keep `UNCHECKED` (`E6_IDENTITY_NOT_IMPLEMENTED`). The
 promotion judgment (default off, refused by the runners) reads the same fact; every other
-condition is unchanged, so promotion stays refused.
+condition is unchanged, so promotion stays refused. A result with no binding at all (the CLI
+by hand) records `UNCHECKED` (`NO_EXECUTION_BINDING`: no check could run); a fact that fails
+a condition is `UNESTABLISHED` with that condition as its basis.
+
+Compatibility: each protocol has its own rule, frozen in an append-only table
+(`not_eq_contract.IDENTITY_ASSESSMENT_RULES`), and a record is assessed by the rule of the
+protocol its fact names. A change of what establishes P13 is a new protocol with a new rule,
+never an edit, so a written record is never re-interpreted by later code; a fact of an
+unknown protocol is refused. Re-assessing an old record and reusing an old result are
+separate: a new protocol changes the decision contract descriptor, hence the binding and the
+pair target, so its results are never reused across protocols.
 
 A v7 run reuses a pair only under its exact target: the source digest is always required
 (no cross-checkout compatibility), and no function-summary or ERROR-only summary reuse. A
