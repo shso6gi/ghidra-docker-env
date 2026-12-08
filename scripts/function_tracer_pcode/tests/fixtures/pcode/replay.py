@@ -132,6 +132,7 @@ def replay_recorded_pair(
     analysis_deadline: Any = None,
     concrete_recording: Optional[Mapping[str, Any]] = None,
     main_promotion: str = "off",
+    execution_binding: str = "none",
 ) -> ReplayOutcome:
     """記録と同じ production path を、記録済み object の上で 1 回走らせる。
 
@@ -206,6 +207,15 @@ def replay_recorded_pair(
         monkeypatch.setattr(
             return_use_evidence, "scan_return_use_or_failure", recorded_return_use_scan(concrete_recording, sides),
         )
+    if execution_binding == "runner":
+        # Issue #348 PR-B: the binding a runner would launch this pair with, checked the
+        # way the pair child checks it (see ``runner_child_binding_record``)
+        checker.execution_binding = runner_child_binding_record(
+            checker.concrete_replay, analysis_deadline, main_promotion,
+            recorded_ghidra_versions=(left_header.get("ghidra_version"), right_header.get("ghidra_version")),
+        )
+    elif execution_binding != "none":
+        raise ValueError(f"unknown execution binding mode: {execution_binding!r}")
     if configure_checker is not None:
         configure_checker(checker)
 
@@ -245,6 +255,66 @@ def replay_recorded_pair(
         result=result, failure=failure, checker=checker, blocker=blocker,
         identical_fast_path=bool(identical_fast_path),
         analyzer_factory_calls=analyzer_factory_calls,
+    )
+
+
+def runner_child_binding_record(
+    options: Any, analysis_deadline: Any, main_promotion: str, *, recorded_ghidra_versions: Any,
+) -> Mapping[str, Any]:
+    """The execution binding column of a replayed pair (Issue #348 PR-B).
+
+    The expected digest comes from the runner's own derivation
+    (``runner_concrete_policy``: the stages and budget the recording ran with, the
+    promotion setting, this process's decision contract); the pair's binding is
+    built the way the pair child builds it (the stage plan of the options it runs,
+    the contract it builds itself) and compared with it.  The running Ghidra of a
+    replay is the one that recorded the fixture (both headers name it): it is
+    compared with the installed one, as the child compares its JVM.  Anything but
+    a bound, matching binding raises -- the child would end without a result.
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.decision_contract import (
+        GHIDRA_RUNTIME_MATCH,
+        ghidra_runtime_check,
+        production_decision_contract,
+    )
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        STATE_BOUND,
+        binding_record,
+        build_execution_binding,
+        expected_state,
+    )
+    from scripts.function_tracer_pcode.checker.concrete_replay import concrete_stage_plan
+    from scripts.function_tracer_pcode.concrete.stage_plan import seconds_text
+    from scripts.function_tracer_pcode.reporting.runner_concrete_policy import (
+        resolve_runner_concrete_identity,
+        resolve_runner_concrete_policy,
+    )
+
+    deadline_seconds = getattr(analysis_deadline, "budget_seconds", None)
+    policy, _warning = resolve_runner_concrete_policy(
+        stages="witness_replay" if options is not None else "none",
+        budget=seconds_text(options.budget_seconds) if options is not None else "",
+        analysis_timeout_enabled=deadline_seconds is not None,
+    )
+    expected = resolve_runner_concrete_identity(policy, main_promotion).binding_digest
+    contract = production_decision_contract()
+    binding = build_execution_binding(
+        plan=concrete_stage_plan(options, deadline_seconds),
+        main_promotion=main_promotion,
+        contract=contract,
+    )
+    state = expected_state(binding, contract_available=contract.available, expected=expected)
+    if state != STATE_BOUND:
+        raise AssertionError(f"the replayed pair's binding is {state}: the runner launched {expected}, it runs {binding.digest}")
+    versions = {version for version in recorded_ghidra_versions if version}
+    running = versions.pop() if len(versions) == 1 else None
+    installed = contract.component("pcode.ghidra_installed")
+    check = ghidra_runtime_check(installed, running)
+    if check != GHIDRA_RUNTIME_MATCH:
+        raise AssertionError(f"the recording's Ghidra ({running}) is not the installed one ({installed}): {check}")
+    return binding_record(
+        binding, state=state, expected=expected, ghidra_installed=installed, ghidra_runtime_check=check,
     )
 
 

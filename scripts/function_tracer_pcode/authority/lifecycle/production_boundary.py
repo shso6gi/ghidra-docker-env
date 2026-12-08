@@ -295,6 +295,28 @@ def concrete_promotion_setting(checker: Any) -> str:
     return setting if setting in ("off", "on") else "off"
 
 
+def execution_identity_binding(checker: Any) -> Any:
+    """The binding fact of the checker's execution binding column (Issue #348 PR-B).
+
+    ``None`` when the checker was given no column (a run with no binding: the CLI
+    by hand, a test).  A column that does not read gives no fact either; the
+    classifier then refuses the result, since its records' fact is not its column's.
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+        BindingRefused,
+        identity_binding_fact,
+    )
+
+    column = getattr(checker, "execution_binding", None)
+    if column is None:
+        return None
+    try:
+        return identity_binding_fact(column)
+    except BindingRefused:
+        return None
+
+
 def _concrete_promotion_factory(checker: Any, holder: Dict[str, Any]) -> Any:
     """The promotion authority of R's record, after the seal (Issue #344, E5 PR-B).
 
@@ -310,12 +332,15 @@ def _concrete_promotion_factory(checker: Any, holder: Dict[str, Any]) -> Any:
         build_promotion_authority,
     )
 
+    identity_binding = execution_identity_binding(checker)
+
     def factory(stream: Any, projection: Any) -> Any:
         record = holder.get("record")
         try:
             authority = build_promotion_authority(
                 setting="on", stream=stream, projection=projection,
                 artifact=getattr(record, "artifact", None),
+                identity_binding=identity_binding,
             )
         except (TypeError, ValueError, KeyError, AttributeError) as exc:
             holder["promotion_failure"] = f"{type(exc).__name__}: {exc}"[:300]
@@ -356,7 +381,9 @@ def _attach_concrete_producer(result: Any, holder: Mapping[str, Any]) -> None:
     result.diagnostics = current
 
 
-def _attach_not_eq_contract(result: Any, *, candidate: Any, projection: Any, session: Any) -> None:
+def _attach_not_eq_contract(
+    result: Any, *, candidate: Any, projection: Any, session: Any, identity_binding: Any = None,
+) -> None:
     """Issue #344 (E5): build and attach the NOT_EQ contract column (a record only).
 
     The builder contains its own failures (typed); the decision, the conditional
@@ -370,6 +397,7 @@ def _attach_not_eq_contract(result: Any, *, candidate: Any, projection: Any, ses
 
     column, state = build_not_eq_contract(
         result, candidate=candidate, projection=projection, session=session,
+        identity_binding=identity_binding,
     )
     if column is not None:
         result.not_eq_contract = column
@@ -855,6 +883,7 @@ def run_check_from_binaries_with_v2_pilot(
                 candidate=evidence.pilot_result.candidate,
                 projection=evidence.pilot_result.reduction.projection,
                 session=session,
+                identity_binding=execution_identity_binding(checker),
             )
             promoted_contract = None
             if reconciliation_error is None and _adopted_concrete_not_eq(result, evidence.pilot_result):

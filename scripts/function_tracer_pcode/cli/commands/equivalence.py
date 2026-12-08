@@ -750,21 +750,29 @@ def _check_running_ghidra(args) -> None:
     context["ghidra_runtime_check"] = check
 
 
-def _attach_execution_binding(result, args) -> None:
-    """Put the execution binding record on ``result`` (every result the child emits)."""
+def _execution_binding_record(args):
+    """The execution binding column of this child (``None`` before it was established)."""
 
     from scripts.function_tracer_pcode.authority.decision.execution_binding import binding_record
 
     context = getattr(args, "_concrete_execution_binding_state", None)
     if not isinstance(context, dict):
-        return
-    result.concrete_execution_binding = binding_record(
+        return None
+    return binding_record(
         context["binding"],
         state=context["state"],
         expected=context["expected"],
         ghidra_installed=context["ghidra_installed"],
         ghidra_runtime_check=context["ghidra_runtime_check"],
     )
+
+
+def _attach_execution_binding(result, args) -> None:
+    """Put the execution binding record on ``result`` (every result the child emits)."""
+
+    record = _execution_binding_record(args)
+    if record is not None:
+        result.concrete_execution_binding = record
 
 
 def run_equivalence_check(args):
@@ -949,6 +957,9 @@ def run_equivalence_check(args):
         observes_fenv=getattr(args, "observe_fenv", False),
         identical_fast_path=not getattr(args, "no_identical_fast_path", False),
         concrete_replay=_concrete_replay_options(args),
+        # Issue #348 PR-B: the column checked before the analysis and against the running
+        # JVM; the NOT_EQ contract records carry its binding fact (never a verdict input)
+        execution_binding=_execution_binding_record(args),
     )
 
     available_solvers = checker.solver_runner.get_available_solvers()

@@ -221,8 +221,94 @@ def verify_record_against_target(
         raise BindingRefused("the result's running Ghidra was not checked against the installed one")
 
 
+#: The keys of a NOT_EQ contract record's binding fact (Issue #348 PR-B).
+IDENTITY_BINDING_FACT_KEYS = frozenset({
+    "protocol", "state", "binding_digest", "decision_contract_digest",
+    "premise_manifest_digest", "ghidra_runtime_check",
+})
+
+
+def identity_binding_fact(record: Any, *, protocol: Optional[str] = None) -> Dict[str, Any]:
+    """What a NOT_EQ contract record states about the binding its result ran under.
+
+    Derived from the result's own binding column (``record``, read strictly here),
+    never from a CLI value: the protocol of this code, the column's state and
+    binding digest, and the decision contract and premise manifest the binding
+    names, with the running Ghidra's check.  The record states these as facts; its
+    ``PREMISE_MANIFEST_IN_IDENTITY`` condition is assessed from them
+    (``not_eq_contract.assess_conditions``), the classifier signs the result only
+    when every record's fact is its column's (``verify_contract_identity_bindings``),
+    and a report joins it to the config and the signed target again.
+
+    ``protocol`` is this code's protocol unless given: a report rebuilds the fact of
+    an older tree under the protocol that tree declares, never under its own.
+    """
+
+    from scripts.function_tracer_pcode.authority.decision.decision_contract import IDENTITY_BINDING_PROTOCOL
+
+    column = validate_binding_record(record)
+    return {
+        "protocol": IDENTITY_BINDING_PROTOCOL if protocol is None else protocol,
+        "state": column["state"],
+        "binding_digest": column["binding_digest"],
+        "decision_contract_digest": column["binding"]["decision_contract_digest"],
+        "premise_manifest_digest": column["binding"]["premise_manifest_digest"],
+        "ghidra_runtime_check": column["ghidra_runtime_check"],
+    }
+
+
+def validate_identity_binding_fact(fact: Any) -> Optional[Mapping[str, Any]]:
+    """The strict reader of a record's fact (``None`` is the fact of a result that ran
+    with no binding at all; anything malformed is ``BindingRefused``)."""
+
+    if fact is None:
+        return None
+    if not isinstance(fact, Mapping) or set(fact) != IDENTITY_BINDING_FACT_KEYS:
+        raise BindingRefused("identity binding fact keys")
+    if type(fact["protocol"]) is not str or not fact["protocol"]:
+        raise BindingRefused("identity binding fact protocol")
+    if fact["state"] not in RECORD_STATES:
+        raise BindingRefused("identity binding fact state")
+    for key in ("binding_digest", "decision_contract_digest", "premise_manifest_digest"):
+        if not _is_digest(fact[key]):
+            raise BindingRefused(f"identity binding fact {key}")
+    if type(fact["ghidra_runtime_check"]) is not str or not fact["ghidra_runtime_check"]:
+        raise BindingRefused("identity binding fact runtime check")
+    return fact
+
+
+def verify_contract_identity_bindings(payload: Mapping[str, Any]) -> None:
+    """The classifier's check of the NOT_EQ contract records before signing (PR-B).
+
+    Every record of the result's NOT_EQ contract column must carry exactly the
+    binding fact of the result's own binding column (``identity_binding_fact``),
+    which ``verify_record_against_target`` has already joined to the target being
+    signed.  So a signed record's identity condition rests on the signed target's
+    binding, not on what the child was told.  ``BindingRefused`` otherwise; a result
+    without the column (no NOT_EQ) has nothing to check.
+    """
+
+    column = payload.get("not_eq_contract") if isinstance(payload, Mapping) else None
+    if column is None:
+        return
+    records = column.get("records") if isinstance(column, Mapping) else None
+    if not isinstance(records, list) or not records:
+        raise BindingRefused("the NOT_EQ contract column has no records")
+    expected = identity_binding_fact(payload.get("concrete_execution_binding"))
+    for record in records:
+        inputs = record.get("inputs") if isinstance(record, Mapping) else None
+        if not isinstance(inputs, Mapping) or "identity_binding" not in inputs:
+            raise BindingRefused("a NOT_EQ contract record without its binding fact")
+        if inputs["identity_binding"] != expected:
+            raise BindingRefused("a NOT_EQ contract record's binding fact is not its result's binding")
+
+
 __all__ = [
     "BINDING_REFUSED_EXIT",
+    "IDENTITY_BINDING_FACT_KEYS",
+    "identity_binding_fact",
+    "validate_identity_binding_fact",
+    "verify_contract_identity_bindings",
     "BindingRefused",
     "EXECUTION_BINDING_RECORD_MAX_BYTES",
     "EXECUTION_BINDING_RECORD_SCHEMA",

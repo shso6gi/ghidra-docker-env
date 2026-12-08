@@ -187,6 +187,7 @@ class EquivalenceChecker(PreflightGateMixin, RootCauseMixin, RecoveryProofMixin,
         identical_fast_path: bool = True,
         analyzer_factory: Optional[Callable[..., Any]] = None,
         concrete_replay: Optional[ConcreteReplayOptions] = None,
+        execution_binding: Optional[Mapping[str, Any]] = None,
     ):
         """
         Args:
@@ -204,6 +205,11 @@ class EquivalenceChecker(PreflightGateMixin, RootCauseMixin, RecoveryProofMixin,
             identical_fast_path: 同一バイナリ・同一関数を identity proof で
                 早期に EQUIVALENT 確定する（Issue #15）。False でも identity の
                 観測と結果 JSON への記録は続ける。
+            execution_binding: この pair の execution binding の列（Issue #348 PR-B。CLI の子が
+                解析の前と JVM の起動の直後に照合したもの。``checker.execution_binding``）。
+                NOT_EQ の契約記録は、この列から作った binding の事実を持ち、
+                ``PREMISE_MANIFEST_IN_IDENTITY`` をそこから評価する。判定の入力ではない。
+                ``None``（既定）なら binding なしで走った pair として記録する。
             analyzer_factory: ``ReturnAnalyzer`` を作る collaborator（Issue #109）。
                 既定 None のときは ``ReturnAnalyzer`` をそのまま使い、production
                 の挙動は変わらない。記録器と再生器はこの 1 点だけで解析器の
@@ -277,6 +283,7 @@ class EquivalenceChecker(PreflightGateMixin, RootCauseMixin, RecoveryProofMixin,
         if concrete_replay is not None and type(concrete_replay) is not ConcreteReplayOptions:
             raise TypeError("concrete_replay must be ConcreteReplayOptions or None")
         self.concrete_replay = concrete_replay
+        self.execution_binding = execution_binding
         if canonical_decision_cutover:
             from scripts.function_tracer_pcode.authority.decision.production_cutover import (
                 build_default_cutover_connector,

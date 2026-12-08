@@ -81,6 +81,7 @@ def _smt(**overrides):
         m2=_m2(),
         residual_assumptions=(),
         eq_side_present=False,
+        identity_binding=None,
     )
     args.update(overrides)
     return smt_inputs(**args)
@@ -130,6 +131,7 @@ def _concrete(evidence=None, sparing=(), eq_side=False):
         evidence_payload=evidence or _evidence(),
         sparing_declarations=sparing,
         eq_side_present=eq_side,
+        identity_binding=None,
     )
 
 
@@ -240,8 +242,14 @@ def test_eq_side_evidence_and_manifest():
     states = _states(assess_conditions(_smt(eq_side_present=True), manifest=MANIFEST))
     assert states[C.NO_EQ_SIDE_EVIDENCE.value][0] == "UNESTABLISHED"
     assert states[C.PREMISE_MANIFEST_CONSISTENT.value] == ("ESTABLISHED", "MANIFEST_CONSISTENT")
-    # recording the manifest is not binding it into the identity (E6)
-    assert states[C.PREMISE_MANIFEST_IN_IDENTITY.value] == ("UNCHECKED", "E6_IDENTITY_NOT_IMPLEMENTED")
+    # recording the manifest is not binding it into the identity: a record of a result that
+    # ran with no execution binding leaves it unchecked (Issue #348 PR-B) ...
+    assert states[C.PREMISE_MANIFEST_IN_IDENTITY.value] == ("UNCHECKED", "NO_EXECUTION_BINDING")
+    # ... and a record written before PR-B (no binding fact) re-assesses to what it said
+    legacy = {key: value for key, value in _smt().items() if key != "identity_binding"}
+    assert _states(assess_conditions(legacy, manifest=MANIFEST))[C.PREMISE_MANIFEST_IN_IDENTITY.value] == (
+        "UNCHECKED", "E6_IDENTITY_NOT_IMPLEMENTED",
+    )
 
 
 def test_a_component_not_read_leaves_the_manifest_unestablished():

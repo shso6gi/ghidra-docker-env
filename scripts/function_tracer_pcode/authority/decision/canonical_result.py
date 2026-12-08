@@ -1414,6 +1414,7 @@ def classify_pair_status(
         envelope = authority.envelope
         _require_logged_result(log_path, envelope)
         from scripts.function_tracer_pcode.authority.decision.execution_binding import (
+            verify_contract_identity_bindings,
             verify_record_against_target,
         )
 
@@ -1421,6 +1422,9 @@ def classify_pair_status(
             verify_record_against_target(
                 envelope.payload, target, outcome=envelope.outcome.value,
             )
+            # Issue #348 PR-B: each NOT_EQ contract record's binding fact is this
+            # result's column's, now joined to the target being signed
+            verify_contract_identity_bindings(envelope.payload)
         conditional = conditional_pair_status_projection(
             envelope.payload,
             result_occurrence_id=expected["result_occurrence_id"],

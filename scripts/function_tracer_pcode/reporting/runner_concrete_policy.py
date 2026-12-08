@@ -132,7 +132,10 @@ PROMOTION_FLAG = "--concrete-main-promotion"
 
 #: 結果の契約の宣言の key（run manifest。`MANIFEST_KEYS` = 設定とは別）
 KEY_RESULT_CONTRACT_NOT_EQ = "result_contract_not_eq"
-RESULT_CONTRACT_KEYS: Tuple[str, ...] = (KEY_RESULT_CONTRACT_NOT_EQ,)
+#: Issue #348 PR-B: the identity binding protocol of the records (each NOT_EQ contract
+#: record then carries the result's binding fact; a tree without it is written before)
+KEY_RESULT_CONTRACT_IDENTITY_BINDING = "result_contract_identity_binding"
+RESULT_CONTRACT_KEYS: Tuple[str, ...] = (KEY_RESULT_CONTRACT_NOT_EQ, KEY_RESULT_CONTRACT_IDENTITY_BINDING)
 
 #: 有効な段があるときの ``concrete_inactive_reason``
 ACTIVE = "active"
@@ -143,11 +146,16 @@ _WITNESS_REPLAY_OFF_FLAG = "--no-concrete-replay"
 
 
 def result_contract_fields() -> Dict[str, str]:
-    """この code が結果に書く契約の版（Issue #344: NOT_EQ の契約記録）。"""
+    """この code が結果に書く契約の版（Issue #344: NOT_EQ の契約記録。Issue #348 PR-B: 記録が
+    持つ binding の事実の protocol）。"""
 
+    from scripts.function_tracer_pcode.authority.decision.decision_contract import IDENTITY_BINDING_PROTOCOL
     from scripts.function_tracer_pcode.authority.decision.not_eq_contract import NOT_EQ_CONTRACT_VERSION
 
-    return {KEY_RESULT_CONTRACT_NOT_EQ: NOT_EQ_CONTRACT_VERSION}
+    return {
+        KEY_RESULT_CONTRACT_NOT_EQ: NOT_EQ_CONTRACT_VERSION,
+        KEY_RESULT_CONTRACT_IDENTITY_BINDING: IDENTITY_BINDING_PROTOCOL,
+    }
 
 
 class ConcretePolicyError(ValueError):

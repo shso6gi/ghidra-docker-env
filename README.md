@@ -515,6 +515,29 @@ verified ending (`supervisor_terminal` only for a signed deadline terminal; a si
 result without its column is `missing`; an unsigned status is `status_unverified`), the
 signed target's binding (`target_other_binding`), then the column.
 
+`PREMISE_MANIFEST_IN_IDENTITY` (P13) of the NOT_EQ contract (Issue #348 PR-B, protocol
+`contract-binding-v2`): every contract record carries the binding fact of its result's own
+binding column (protocol, state, binding / decision contract / premise manifest digests, the
+running Ghidra's check), and P13 is `ESTABLISHED` only for a fact of this protocol that is
+`BOUND`, matched the running Ghidra and names the column's own premise manifest. The
+classifier signs a result only when every record's fact is its binding column's (already
+joined to the target being signed); the report joins each fact again to the column, the
+signed target, the config (binding, contract and manifest digests) and the signed result,
+and the run manifest declares which trees carry it (`result_contract_identity_binding`).
+Records of a tree written before PR-B keep `UNCHECKED` (`E6_IDENTITY_NOT_IMPLEMENTED`). The
+promotion judgment (default off, refused by the runners) reads the same fact; every other
+condition is unchanged, so promotion stays refused. A result with no binding at all (the CLI
+by hand) records `UNCHECKED` (`NO_EXECUTION_BINDING`: no check could run); a fact that fails
+a condition is `UNESTABLISHED` with that condition as its basis.
+
+Compatibility: each protocol has its own rule, frozen in an append-only table
+(`not_eq_contract.IDENTITY_ASSESSMENT_RULES`), and a record is assessed by the rule of the
+protocol its fact names. A change of what establishes P13 is a new protocol with a new rule,
+never an edit, so a written record is never re-interpreted by later code; a fact of an
+unknown protocol is refused. Re-assessing an old record and reusing an old result are
+separate: a new protocol changes the decision contract descriptor, hence the binding and the
+pair target, so its results are never reused across protocols.
+
 A v7 run reuses a pair only under its exact target: the source digest is always required
 (no cross-checkout compatibility), and no function-summary or ERROR-only summary reuse. A
 FULL run, and a v7 run with promotion on, another mode or a rerun manifest, is admitted only

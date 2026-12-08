@@ -13,9 +13,17 @@ Issue #348: the manifest's Ghidra component is the *installed* version (read fro
 ``application.properties``, no JVM), so the replays run against a pinned installation
 (``INSTALLED_GHIDRA``, the version the recorded evidence names): the result does not
 depend on whether the host has Ghidra.  ``PREMISE_MANIFEST_CONSISTENT`` is then
-established (the evidence's versions are the manifest's); ``PREMISE_MANIFEST_IN_IDENTITY``
-stays unchecked (PR-B).  A control replays one pair with no installation, where the
-component is ``unavailable`` and consistency is refused (fail closed).  Needs the z3 CLI,
+established (the evidence's versions are the manifest's).
+
+Issue #348 PR-B: the replays run under the binding a runner launches the pair with
+(``--execution-binding runner``: the expected digest from ``runner_concrete_policy``, the
+pair's own binding checked against it as the child checks it, and the recording's Ghidra
+compared with the installed one).  ``PREMISE_MANIFEST_IN_IDENTITY`` is then established,
+so it is the **only** condition that leaves the refusal: every pair is still REFUSED, for
+every other condition it named before.  A replay without a binding names it again
+(``NO_EXECUTION_BINDING``).  A control replays one pair with no installation, where the
+component is ``unavailable``: consistency is refused, and a child would refuse the
+binding, so it runs without one (fail closed on both).  Needs the z3 CLI,
 like the recorded corpus (fails, never skips).
 """
 
@@ -43,9 +51,10 @@ INSTALLED_GHIDRA = "12.0.1"
 #: what every refusal of contract v1 names (no production means yet)
 ALWAYS_MISSING = {
     "DECLARATIONS_ADMITTED_FOR_MAIN", "INPUT_SOURCE_VALID", "INPUT_SURFACE_VERIFIED",
-    "OBSERVATION_VERIFIED_RANGE", "PREMISE_MANIFEST_IN_IDENTITY",
-    "RELIANCE_FOUR_LAYERS",
+    "OBSERVATION_VERIFIED_RANGE", "RELIANCE_FOUR_LAYERS",
 }
+#: what a refusal named before Issue #348 PR-B in addition (no binding to assess it from)
+IDENTITY = "PREMISE_MANIFEST_IN_IDENTITY"
 
 
 @pytest.fixture
@@ -68,13 +77,13 @@ EXPECTED = {
 }
 
 
-def _replay(case: str, setting: str) -> dict:
+def _replay(case: str, setting: str, binding: str = "runner") -> dict:
     with tempfile.TemporaryDirectory(prefix="recorded-promotion-") as work:
         output = Path(work) / "report.json"
         returncode, stdout, stderr = run_replay_worker(
             [sys.executable, "-B", "-m", WORKER, "--case-dir", str(FIXTURES / case), "--case-id", case,
              "--variant", f"promotion-{setting}", "--output", str(output), "--concrete",
-             "--main-promotion", setting],
+             "--main-promotion", setting, "--execution-binding", binding],
             case_id=case, variant=f"promotion-{setting}", budget_seconds=BUDGET_SECONDS,
         )
         assert returncode == 0 and output.is_file(), (stdout[-4000:], stderr[-4000:])
@@ -108,6 +117,7 @@ def test_promotion_on_promotes_no_recorded_pair_and_names_its_refusal(case, inst
     judgment = promotion["judgment"]
     assert judgment["state"] == "REFUSED" and judgment["refusal"] == "CONDITIONS_UNESTABLISHED"
     assert set(judgment["missing"]) == ALWAYS_MISSING | expected
+    assert IDENTITY not in judgment["missing"]
     # the canonical bundle carries the authority the replay derived again
     bundle = on_payload["canonical_result_finalization_bundle"]
     assert bundle["concrete_promotion_authority"]["authority_digest"] == promotion["authority_digest"]
@@ -117,6 +127,18 @@ def test_promotion_on_promotes_no_recorded_pair_and_names_its_refusal(case, inst
             assert record["lane"] == "CONDITIONAL"
             assert record["promotion"]["judgment"] == "REFUSED"
             assert record["promotion"]["authority_digest"] == promotion["authority_digest"]
+        identity = {item["condition"]: item for item in record["conditions"]}[IDENTITY]
+        assert (identity["state"], identity["basis"]) == ("ESTABLISHED", "MANIFEST_BOUND_IN_IDENTITY")
+        assert record["inputs"]["identity_binding"]["state"] == "BOUND"
+
+
+def test_without_a_binding_the_identity_condition_is_named_again(installed_ghidra):
+    """The same pair with no binding: P13 is unchecked and the refusal names it again."""
+    if shutil.which("z3") is None:
+        raise AssertionError("the recorded promotion replay needs the z3 CLI on PATH")
+    case = "loopmult10_foo_N_B1_O_B1"
+    judgment = _replay(case, "on", binding="none")["payload"]["diagnostics"]["concrete_promotion"]["judgment"]
+    assert set(judgment["missing"]) == ALWAYS_MISSING | EXPECTED[case] | {IDENTITY}
 
 
 def test_without_an_installation_the_manifest_is_not_consistent(tmp_path, monkeypatch):
@@ -125,5 +147,5 @@ def test_without_an_installation_the_manifest_is_not_consistent(tmp_path, monkey
         raise AssertionError("the recorded promotion replay needs the z3 CLI on PATH")
     monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(tmp_path / "no-ghidra"))
     case = "loopmult10_foo_N_B1_O_B1"
-    judgment = _replay(case, "on")["payload"]["diagnostics"]["concrete_promotion"]["judgment"]
-    assert set(judgment["missing"]) == ALWAYS_MISSING | EXPECTED[case] | {"PREMISE_MANIFEST_CONSISTENT"}
+    judgment = _replay(case, "on", binding="none")["payload"]["diagnostics"]["concrete_promotion"]["judgment"]
+    assert set(judgment["missing"]) == ALWAYS_MISSING | EXPECTED[case] | {"PREMISE_MANIFEST_CONSISTENT", IDENTITY}

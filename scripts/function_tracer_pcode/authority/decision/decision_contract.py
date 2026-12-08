@@ -26,10 +26,18 @@ The running JVM's version is only compared against it (``ghidra_runtime_check``)
 the pair child once its JVM runs (``cli.commands.equivalence._check_running_ghidra``).
 
 ``identity_binding_protocol`` names how far the binding of this descriptor to a
-pair's result is verified: ``pair-binding-v1`` -- the child and the classifier
-compare the binding with the signed pair target (Issue #348 PR-A).  PR-B, which
-evaluates the NOT_EQ contract's identity condition from it, is a new protocol,
-so results of the two are never reused for each other.
+pair's result is verified:
+
+* ``pair-binding-v1`` (Issue #348 PR-A) -- the child and the classifier compare
+  the binding with the signed pair target;
+* ``contract-binding-v2`` (Issue #348 PR-B) -- in addition, every NOT_EQ contract
+  record carries the child's binding fact (``execution_binding.identity_binding_fact``),
+  its ``PREMISE_MANIFEST_IN_IDENTITY`` condition is assessed from it, and the
+  classifier signs the result only when each record's fact is the result's own
+  binding column's.
+
+A change of protocol changes this descriptor's digest, hence the binding and the
+pair target: results of two protocols are never reused for each other.
 
 Nothing here is a decision input.
 """
@@ -43,7 +51,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 from scripts.function_tracer_pcode.authority.contracts import authority_digest
 
 DECISION_CONTRACT_SCHEMA = "concrete-decision-contract-v1"
-IDENTITY_BINDING_PROTOCOL = "pair-binding-v1"
+IDENTITY_BINDING_PROTOCOL = "contract-binding-v2"
 
 #: Input-validity methods and their production status (v2.2 D13, v2.3 D15):
 #: M1 = run monitors, M2 = SMT UB constraints, M3 = reference builds (evaluation

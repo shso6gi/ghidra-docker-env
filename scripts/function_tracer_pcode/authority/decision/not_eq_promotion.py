@@ -60,7 +60,9 @@ from scripts.function_tracer_pcode.authority.decision.not_eq_contract import (
     residual_coverage,
 )
 
-PROMOTION_AUTHORITY_SCHEMA = "concrete-promotion-authority-v1"
+#: v2 (Issue #348 PR-B): the authority carries the result's execution binding fact,
+#: from which the record's PREMISE_MANIFEST_IN_IDENTITY condition is assessed.
+PROMOTION_AUTHORITY_SCHEMA = "concrete-promotion-authority-v2"
 #: The proof kind name the recorded inputs of a promoted record carry.
 CONCRETE_PROOF_KIND = "CONCRETE_COUNTEREXAMPLE"
 
@@ -270,6 +272,7 @@ def _issuable(evidence_record: Any, result_occurrence_id: str) -> bool:
 _AUTHORITY_KEYS = frozenset({
     "schema", "setting", "contract_version", "result_occurrence_id", "artifact_digest", "evidence",
     "manifest", "sparing_declarations", "eq_side_present", "basis", "judgment", "authority_digest",
+    "identity_binding",
 })
 
 
@@ -307,6 +310,7 @@ def _derive(
     evidence: Mapping[str, Any],
     manifest: Mapping[str, Any],
     registry: Any,
+    identity_binding: Optional[Mapping[str, Any]],
 ) -> ConcretePromotionAuthority:
     """The authority of one evidence record (pure; a failure is a contained refusal)."""
 
@@ -318,6 +322,7 @@ def _derive(
         "artifact_digest": artifact_digest,
         "evidence": dict(evidence),
         "manifest": dict(manifest),
+        "identity_binding": None if identity_binding is None else dict(identity_binding),
         "sparing_declarations": None,
         "eq_side_present": None,
         "basis": None,
@@ -331,6 +336,7 @@ def _derive(
         inputs = concrete_inputs(
             proof_kind=CONCRETE_PROOF_KIND, evidence_payload=evidence,
             sparing_declarations=sparing, eq_side_present=eq_side,
+            identity_binding=identity_binding,
         )
         conditions = assess_conditions(inputs, manifest=manifest)
     except (KeyError, TypeError, ValueError, AttributeError, IndexError):
@@ -423,8 +429,12 @@ def build_promotion_authority(
     artifact: Any,
     registry: Any = None,
     manifest: Any = None,
+    identity_binding: Optional[Mapping[str, Any]] = None,
 ) -> Optional[ConcretePromotionAuthority]:
     """The authority for R's artifact, or ``None`` when there is nothing to judge.
+
+    ``identity_binding`` is the result's binding fact (Issue #348 PR-B): the judgment's
+    record assesses ``PREMISE_MANIFEST_IN_IDENTITY`` from it, like the contract record.
 
     Nothing to judge: the setting is off, or R recorded no decisive evidence that
     the sealed stream names (``concrete_record_in_stream``).
@@ -453,6 +463,7 @@ def build_promotion_authority(
         evidence=evidence.to_json(),
         manifest=manifest,
         registry=registry,
+        identity_binding=identity_binding,
     )
 
 
@@ -509,6 +520,9 @@ def verify_promotion_authority(
         evidence=evidence,
         manifest=payload["manifest"],
         registry=production_guard_registry() if registry is None else registry,
+        # the fact is the result's own; the classifier joins every contract record's
+        # copy of it to the signed target before the result is signed
+        identity_binding=payload["identity_binding"],
     )
     if again.payload != payload:
         raise ValueError("a promotion authority differs from its derivation")
